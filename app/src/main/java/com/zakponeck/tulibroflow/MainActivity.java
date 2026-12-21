@@ -23,6 +23,7 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -64,6 +65,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
+import java.util.Calendar;
+import java.util.HashSet;
 
 /**
  * Tu Libro Flow — lector propio de Brandon (zakponeck).
@@ -75,6 +80,9 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 1001;
     private static final int REQ_EXPORT = 1002;
     private static final int REQ_BACKUP = 1003;
+    private static final int REQ_COVER = 1004;
+    private static final int REQ_ZIP_EXPORT = 1005;
+    private static final int REQ_ZIP_IMPORT = 1006;
 
     // ---------- Modelos ----------
     static class Book {
@@ -94,6 +102,8 @@ public class MainActivity extends Activity {
         boolean favorite = false;
         boolean finished = false;
         long readingMillis = 0;
+        String collection = "";
+        String tags = "";
 
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
@@ -103,6 +113,7 @@ public class MainActivity extends Activity {
             o.put("progress", progress); o.put("unit", unit); o.put("unitRatio", unitRatio);
             o.put("totalUnits", totalUnits); o.put("favorite", favorite);
             o.put("finished", finished); o.put("readingMillis", readingMillis);
+            o.put("collection", collection); o.put("tags", tags);
             return o;
         }
         static Book fromJson(JSONObject o) {
@@ -115,6 +126,7 @@ public class MainActivity extends Activity {
             b.unit = o.optInt("unit", 0); b.unitRatio = o.optDouble("unitRatio", 0);
             b.totalUnits = o.optInt("totalUnits", 0); b.favorite = o.optBoolean("favorite", false);
             b.finished = o.optBoolean("finished", false); b.readingMillis = o.optLong("readingMillis", 0);
+            b.collection = o.optString("collection", ""); b.tags = o.optString("tags", "");
             return b;
         }
     }
@@ -143,6 +155,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    static class Highlight {
+        String id = UUID.randomUUID().toString();
+        String bookId = ""; int unit = 0; String text = ""; String note = "";
+        String color = "Amarillo"; long time = System.currentTimeMillis();
+        JSONObject toJson() throws Exception { JSONObject o=new JSONObject();
+            o.put("id",id);o.put("bookId",bookId);o.put("unit",unit);o.put("text",text);
+            o.put("note",note);o.put("color",color);o.put("time",time); return o; }
+        static Highlight fromJson(JSONObject o){ Highlight h=new Highlight();
+            h.id=o.optString("id",h.id);h.bookId=o.optString("bookId","");h.unit=o.optInt("unit",0);
+            h.text=o.optString("text","");h.note=o.optString("note","");h.color=o.optString("color","Amarillo");
+            h.time=o.optLong("time",0); return h; }
+    }
+
     static class Theme {
         final String name; final int bg, surface, text, muted, accent, onAccent;
         Theme(String n, int bg, int s, int t, int m, int a, int oa) {
@@ -163,6 +188,8 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private final List<Book> books = new ArrayList<>();
     private final List<Bookmark> bookmarks = new ArrayList<>();
+    private final List<Highlight> highlights = new ArrayList<>();
+    private Book coverTarget;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private String filter = "Todos";
@@ -191,9 +218,32 @@ public class MainActivity extends Activity {
     private boolean ttsReady = false;
 
     private Theme theme() {
+        if (prefs.getBoolean("customTheme", false)) {
+            return new Theme("Personalizado", prefs.getInt("customBg", 0xFFFFF7ED),
+                prefs.getInt("customSurface", 0xFFFFFFFF), prefs.getInt("customText", 0xFF2B1608),
+                prefs.getInt("customText", 0xFF2B1608), prefs.getInt("customAccent", 0xFFEA580C), 0xFFFFFFFF);
+        }
+        if (prefs.getBoolean("autoNight", false)) {
+            int h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            if (h >= 19 || h < 7) return THEMES[3];
+        }
         int i = prefs.getInt("theme", 0);
         if (i < 0 || i >= THEMES.length) i = 0;
         return THEMES[i];
+    }
+    private void applyBrightness() {
+        WindowManager.LayoutParams lp = getWindow().getAttributes();
+        int b = prefs.getInt("brightness", 0);
+        lp.screenBrightness = b <= 0 ? -1f : Math.max(0.05f, Math.min(1f, b / 100f));
+        getWindow().setAttributes(lp);
+    }
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        if (current != null && prefs.getBoolean("volumeKeys", false)
+                && e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) { stepUnit(rtl && isPageFormat(current) ? -1 : 1); return true; }
+            if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP) { stepUnit(rtl && isPageFormat(current) ? 1 : -1); return true; }
+        }
+        return super.dispatchKeyEvent(e);
     }
 
     @Override protected void onCreate(Bundle saved) {
@@ -234,12 +284,17 @@ public class MainActivity extends Activity {
     private File bookFile(Book b) { return new File(booksDir(), b.fileName); }
 
     private void loadData() {
-        books.clear(); bookmarks.clear();
+        books.clear(); bookmarks.clear(); highlights.clear();
         try {
             File f = new File(getFilesDir(), "library.json");
             if (f.exists()) {
                 JSONArray a = new JSONArray(readTextFile(f));
                 for (int i = 0; i < a.length(); i++) books.add(Book.fromJson(a.getJSONObject(i)));
+            }
+            File hf = new File(getFilesDir(), "highlights.json");
+            if (hf.exists()) {
+                JSONArray a = new JSONArray(readTextFile(hf));
+                for (int i = 0; i < a.length(); i++) highlights.add(Highlight.fromJson(a.getJSONObject(i)));
             }
             File m = new File(getFilesDir(), "bookmarks.json");
             if (m.exists()) {
@@ -257,6 +312,14 @@ public class MainActivity extends Activity {
             JSONArray m = new JSONArray();
             for (Bookmark b : bookmarks) m.put(b.toJson());
             writeTextFile(new File(getFilesDir(), "bookmarks.json"), m.toString());
+            JSONArray ha = new JSONArray();
+            for (Highlight h : highlights) ha.put(h.toJson());
+            writeTextFile(new File(getFilesDir(), "highlights.json"), ha.toString());
+            Book cont = null;
+            for (Book b : books) if (b.lastRead > 0 && !b.finished && (cont == null || b.lastRead > cont.lastRead)) cont = b;
+            prefs.edit().putString("widgetTitle", cont == null ? "Toca para abrir tu biblioteca" : cont.title)
+                .putInt("widgetProgress", cont == null ? 0 : (int) Math.round(cont.progress * 100)).apply();
+            try { ContinueWidget.updateAll(this); } catch (Exception ignored) { }
         } catch (Exception ignored) { }
     }
 
@@ -317,6 +380,7 @@ public class MainActivity extends Activity {
         current = null;
         Theme t = theme();
         applyWindow(t);
+        applyBrightness();
         exitFullscreen();
 
         LinearLayout root = new LinearLayout(this);
@@ -330,7 +394,7 @@ public class MainActivity extends Activity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.addView(tv("📚 Tu Libro Flow", 26, t.text, true));
-        titles.addView(tv(books.size() + " libro(s) · EPUB · PDF · TXT · CBZ", 13, t.muted, false));
+        titles.addView(tv(books.size() + " libro(s) · EPUB · PDF · TXT · CBZ · FB2 · HTML", 13, t.muted, false));
         head.addView(titles, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) titles.getLayoutParams()).weight = 1;
         Button menu = btn("⋮", t.surface, t.text);
@@ -369,7 +433,9 @@ public class MainActivity extends Activity {
         chipsScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        String[] filters = {"Todos", "★ Favoritos", "EPUB", "PDF", "TXT", "CBZ", "Terminados"};
+        java.util.LinkedHashSet<String> fset = new java.util.LinkedHashSet<>(java.util.Arrays.asList("Todos", "★ Favoritos", "EPUB", "PDF", "TXT", "CBZ", "Terminados"));
+        for (Book bk : books) if (!bk.collection.isEmpty()) fset.add("📁 " + bk.collection);
+        String[] filters = fset.toArray(new String[0]);
         for (String f : filters) {
             boolean sel = filter.equals(f);
             Button c = btn(f, sel ? t.accent : t.surface, sel ? t.onAccent : t.text);
@@ -425,8 +491,11 @@ public class MainActivity extends Activity {
             if (filter.equals("Terminados") && !b.finished) continue;
             if ((filter.equals("EPUB") || filter.equals("PDF") || filter.equals("TXT") || filter.equals("CBZ"))
                     && !b.format.equals(filter)) continue;
+            if (filter.startsWith("📁 ") && !b.collection.equals(filter.substring(3))) continue;
             if (!q.isEmpty() && !(b.title.toLowerCase(Locale.ROOT).contains(q)
-                    || b.author.toLowerCase(Locale.ROOT).contains(q))) continue;
+                    || b.author.toLowerCase(Locale.ROOT).contains(q)
+                    || b.collection.toLowerCase(Locale.ROOT).contains(q)
+                    || b.tags.toLowerCase(Locale.ROOT).contains(q))) continue;
             out.add(b);
         }
         Comparator<Book> cmp;
@@ -434,6 +503,8 @@ public class MainActivity extends Activity {
             case 1: cmp = Comparator.comparing((Book b) -> b.title.toLowerCase(Locale.ROOT)); break;
             case 2: cmp = Comparator.comparing((Book b) -> b.author.toLowerCase(Locale.ROOT)); break;
             case 3: cmp = (a, b) -> Double.compare(b.progress, a.progress); break;
+            case 4: cmp = (a, b) -> Long.compare(b.size, a.size); break;
+            case 5: cmp = (a, b) -> Long.compare(b.added, a.added); break;
             default: cmp = (a, b) -> Long.compare(Math.max(b.lastRead, b.added), Math.max(a.lastRead, a.added));
         }
         out.sort(cmp);
@@ -519,6 +590,8 @@ public class MainActivity extends Activity {
         String meta = b.format + " · " + humanSize(b.size)
                 + (b.totalUnits > 0 ? " · " + b.totalUnits + (isPageFormat(b) ? " páginas" : " capítulos") : "");
         info.addView(tv(meta, 13, t.muted, false));
+        if (!b.collection.isEmpty() || !b.tags.isEmpty())
+            info.addView(tv((b.collection.isEmpty() ? "" : "📁 " + b.collection + "  ") + (b.tags.isEmpty() ? "" : "🏷 " + b.tags), 12, t.muted, false));
         info.addView(tv(b.finished ? "✓ Terminado" : Math.round(b.progress * 100) + "% leído", 13, t.accent, true));
         // Barra de progreso
         FrameLayout bar = new FrameLayout(this);
@@ -573,15 +646,18 @@ public class MainActivity extends Activity {
     private void bookMenu(Book b) {
         String[] opts = {"Abrir", b.favorite ? "Quitar de favoritos" : "★ Agregar a favoritos",
                 b.finished ? "Marcar como no terminado" : "✓ Marcar terminado",
+                "📁 Colección y etiquetas", "🖼 Cambiar portada",
                 "Reiniciar progreso", "Información", "Eliminar de la biblioteca"};
         new AlertDialog.Builder(this).setTitle(b.title).setItems(opts, (d, i) -> {
             switch (i) {
                 case 0: openBook(b); break;
                 case 1: b.favorite = !b.favorite; saveData(); showLibrary(); break;
                 case 2: b.finished = !b.finished; if (b.finished) b.progress = 1; saveData(); showLibrary(); break;
-                case 3: b.progress = 0; b.unit = 0; b.unitRatio = 0; b.finished = false; saveData(); showLibrary(); break;
-                case 4: bookInfo(b); break;
-                case 5: confirmDelete(b); break;
+                case 3: editCollectionTags(b); break;
+                case 4: pickCover(b); break;
+                case 5: b.progress = 0; b.unit = 0; b.unitRatio = 0; b.finished = false; saveData(); showLibrary(); break;
+                case 6: bookInfo(b); break;
+                case 7: confirmDelete(b); break;
             }
         }).show();
     }
@@ -615,6 +691,7 @@ public class MainActivity extends Activity {
                     bookFile(b).delete();
                     if (!b.coverName.isEmpty()) new File(coversDir(), b.coverName).delete();
                     bookmarks.removeIf(m -> m.bookId.equals(b.id));
+                    highlights.removeIf(h -> h.bookId.equals(b.id));
                     books.remove(b);
                     saveData(); showLibrary();
                     toast("Libro eliminado");
@@ -630,6 +707,10 @@ public class MainActivity extends Activity {
         pm.getMenu().add("🔖 Todos los marcadores");
         pm.getMenu().add("💾 Exportar respaldo (progreso y marcadores)");
         pm.getMenu().add("📥 Importar respaldo");
+        pm.getMenu().add("🗜 Respaldo completo ZIP (con libros)");
+        pm.getMenu().add("📦 Importar respaldo completo ZIP");
+        pm.getMenu().add("🖍 Subrayados y notas");
+        pm.getMenu().add("🎨 Tema personalizado");
         pm.getMenu().add("ℹ Acerca de");
         pm.setOnMenuItemClickListener(item -> {
             String s = item.getTitle().toString();
@@ -639,6 +720,10 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🔖")) allBookmarks();
             else if (s.startsWith("💾")) exportBackup();
             else if (s.startsWith("📥")) importBackupPick();
+            else if (s.startsWith("🗜")) exportFullZip();
+            else if (s.startsWith("📦")) importFullZipPick();
+            else if (s.startsWith("🖍")) allHighlights();
+            else if (s.startsWith("🎨 Tema personalizado")) customThemeDialog();
             else about();
             return true;
         });
@@ -650,13 +735,13 @@ public class MainActivity extends Activity {
         for (int i = 0; i < THEMES.length; i++)
             names[i] = (i == prefs.getInt("theme", 0) ? "✓ " : "") + THEMES[i].name;
         new AlertDialog.Builder(this).setTitle("Tema de lectura").setItems(names, (d, i) -> {
-            prefs.edit().putInt("theme", i).apply();
+            prefs.edit().putInt("theme", i).putBoolean("customTheme", false).apply();
             after.run();
         }).show();
     }
 
     private void pickSort() {
-        String[] opts = {"Recientes primero", "Título A-Z", "Autor A-Z", "Mayor progreso"};
+        String[] opts = {"Recientes primero", "Título A-Z", "Autor A-Z", "Mayor progreso", "Mayor tamaño", "Fecha agregado"};
         new AlertDialog.Builder(this).setTitle("Ordenar por").setItems(opts, (d, i) -> {
             sortMode = i;
             prefs.edit().putInt("sort", i).apply();
@@ -678,13 +763,16 @@ public class MainActivity extends Activity {
                 + "\nFavoritos: " + fav + " · Terminados: " + fin
                 + "\nMarcadores: " + bookmarks.size()
                 + "\nTiempo total de lectura: " + humanTime(time)
+                + "\nSubrayados: " + highlights.size()
+                + "\nDías de lectura registrados: " + prefs.getStringSet("readingDays", new HashSet<>()).size()
+                + " · Meta diaria: " + prefs.getInt("dailyGoalMin", 20) + " min"
                 + "\nEspacio usado por libros: " + humanSize(size);
         new AlertDialog.Builder(this).setTitle("📊 Estadísticas").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
     private void about() {
-        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.0.0")
+        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.1.0")
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
                         + "Lee EPUB, PDF, TXT y CBZ sin conexión, con biblioteca, portadas, temas, "
                         + "marcadores, búsqueda dentro del libro y lectura en voz alta.\n\n"
@@ -700,7 +788,7 @@ public class MainActivity extends Activity {
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
                 "application/epub+zip", "application/pdf", "text/plain",
-                "application/x-cbz", "application/vnd.comicbook+zip", "application/zip"});
+                "application/x-cbz", "application/vnd.comicbook+zip", "application/zip", "application/x-fictionbook+xml", "text/html", "text/markdown"});
         startActivityForResult(i, REQ_IMPORT);
     }
 
@@ -718,6 +806,12 @@ public class MainActivity extends Activity {
             writeBackup(data.getData());
         } else if (req == REQ_BACKUP && data.getData() != null) {
             readBackup(data.getData());
+        } else if (req == REQ_COVER && data.getData() != null && coverTarget != null) {
+            applyPickedCover(data.getData());
+        } else if (req == REQ_ZIP_EXPORT && data.getData() != null) {
+            writeFullZip(data.getData());
+        } else if (req == REQ_ZIP_IMPORT && data.getData() != null) {
+            readFullZip(data.getData());
         }
     }
 
@@ -763,17 +857,18 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".epub")) format = "EPUB";
         else if (lower.endsWith(".pdf")) format = "PDF";
         else if (lower.endsWith(".cbz")) format = "CBZ";
-        else if (lower.endsWith(".txt") || lower.endsWith(".md")) format = "TXT";
+else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2") || lower.endsWith(".html") || lower.endsWith(".htm")) format = "TXT";
+        else if (lower.endsWith(".zip")) return importZipBooks(uri);
         else {
             String mime = getContentResolver().getType(uri);
             if ("application/pdf".equals(mime)) format = "PDF";
             else if ("application/epub+zip".equals(mime)) format = "EPUB";
             else if (mime != null && mime.startsWith("text/")) format = "TXT";
-            else throw new Exception("formato no soportado (usa EPUB, PDF, TXT o CBZ)");
+            else throw new Exception("formato no soportado (usa EPUB, PDF, TXT, CBZ, FB2, HTML o ZIP con libros)");
         }
         Book b = new Book();
         b.format = format;
-        b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz)$", "").replace('_', ' ');
+        b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "").replace('_', ' ');
         b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
         File dest = bookFile(b);
         long total = 0;
@@ -1125,6 +1220,13 @@ public class MainActivity extends Activity {
             text = new String(bytes, Charset.forName("ISO-8859-1"));
         }
         text = text.replace("\r\n", "\n").replace('\r', '\n');
+        if (text.trim().startsWith("<")) { // FB2 / HTML: quita etiquetas
+            text = text.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ");
+            text = text.replaceAll("(?i)</(p|section|chapter|div|h[1-6]|li|tr)>", "\n\n");
+            text = text.replaceAll("(?i)<br[^>]*>", "\n");
+            text = decodeEntities(text.replaceAll("<[^>]+>", " "));
+            text = text.replaceAll("[ \t]+", " ").replaceAll("\n{3,}", "\n\n");
+        }
         List<String[]> chapters = new ArrayList<>();
         String[] lines = text.split("\n", -1);
         StringBuilder cur = new StringBuilder();
@@ -1253,8 +1355,12 @@ public class MainActivity extends Activity {
 
     private void exitReader() {
         saveReaderPosition();
-        if (current != null && readerStart > 0)
+        if (current != null && readerStart > 0) {
             current.readingMillis += System.currentTimeMillis() - readerStart;
+            java.util.Set<String> days = new HashSet<>(prefs.getStringSet("readingDays", new HashSet<>()));
+            days.add(new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date()));
+            prefs.edit().putStringSet("readingDays", days).apply();
+        }
         readerStart = 0;
         stopAutoScroll();
         if (tts != null) tts.stop();
@@ -1285,6 +1391,7 @@ public class MainActivity extends Activity {
     private void showReader() {
         Theme t = theme();
         applyWindow(t);
+        applyBrightness();
         if (prefs.getBoolean("fullscreen", false)) enterFullscreen(); else exitFullscreen();
 
         LinearLayout root = new LinearLayout(this);
@@ -1374,7 +1481,7 @@ public class MainActivity extends Activity {
         tools.setGravity(Gravity.CENTER);
         String[][] toolDefs = isPageFormat(current)
                 ? new String[][]{{"🔖", "bm"}, {"Aa", "aa"}, {"⛶", "fs"}, {"⇄", "rtl"}}
-                : new String[][]{{"☰", "toc"}, {"🔖", "bm"}, {"🔊", "tts"}, {"🔍", "search"}, {"Aa", "aa"}};
+                : new String[][]{{"☰", "toc"}, {"🔖", "bm"}, {"🖍", "hl"}, {"🔊", "tts"}, {"🔍", "search"}, {"Aa", "aa"}};
         for (String[] def : toolDefs) {
             Button tb = btn(def[0], t.surface, t.text);
             tb.setTextSize(17);
@@ -1397,6 +1504,7 @@ public class MainActivity extends Activity {
             case "bm": showBookmarks(); break;
             case "tts": ttsDialog(); break;
             case "search": searchInBook(); break;
+            case "hl": addHighlight(); break;
             case "aa": readerSettings(); break;
             case "fs": toggleFullscreen(); break;
             case "rtl":
@@ -1511,6 +1619,20 @@ public class MainActivity extends Activity {
                         while (o.outWidth / (sample * 2) >= 1600) sample *= 2;
                         o.inJustDecodeBounds = false; o.inSampleSize = sample;
                         bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+                        if (prefs.getBoolean("doublePage", false) && page + 1 < cbzEntries.size() && bmp != null) {
+                            byte[] b2 = readZipEntry(bookFile(b), cbzEntries.get(page + 1), 24 * 1024 * 1024);
+                            Bitmap second = b2 == null ? null : BitmapFactory.decodeByteArray(b2, 0, b2.length, o);
+                            if (second != null) {
+                                int h = Math.max(bmp.getHeight(), second.getHeight());
+                                Bitmap both = Bitmap.createBitmap(bmp.getWidth() + second.getWidth(), h, Bitmap.Config.ARGB_8888);
+                                android.graphics.Canvas cv = new android.graphics.Canvas(both);
+                                cv.drawColor(Color.WHITE);
+                                // Manga RTL: la página siguiente va a la izquierda.
+                                cv.drawBitmap(rtl ? second : bmp, 0, 0, null);
+                                cv.drawBitmap(rtl ? bmp : second, (rtl ? second : bmp).getWidth(), 0, null);
+                                bmp = both;
+                            }
+                        }
                     }
                 } else if (pdf != null) {
                     synchronized (MainActivity.this) {
@@ -1544,6 +1666,11 @@ public class MainActivity extends Activity {
             pm.getMenu().add("↗ Compartir fragmento");
         }
         pm.getMenu().add("🔖 Marcadores");
+        if (!isPageFormat(current)) {
+            pm.getMenu().add("🖍 Subrayar selección");
+            pm.getMenu().add("📖 Diccionario / traducir selección");
+            pm.getMenu().add("🖍 Ver subrayados de este libro");
+        }
         pm.getMenu().add("🎨 Tema: " + theme().name);
         pm.getMenu().add("⛶ Pantalla completa");
         pm.getMenu().add(current.finished ? "Marcar como no terminado" : "✓ Marcar terminado");
@@ -1556,6 +1683,9 @@ public class MainActivity extends Activity {
             else if (s.contains("desplazamiento")) toggleAutoScroll();
             else if (s.startsWith("↗")) shareExcerpt();
             else if (s.startsWith("🔖")) showBookmarks();
+            else if (s.contains("Subrayar")) addHighlight();
+            else if (s.contains("Diccionario")) dictionarySelection();
+            else if (s.contains("Ver subrayados")) bookHighlights();
             else if (s.startsWith("🎨")) pickTheme(() -> { saveReaderPosition(); showReader(); });
             else if (s.startsWith("⛶")) toggleFullscreen();
             else if (s.contains("terminado")) {
@@ -1791,6 +1921,27 @@ public class MainActivity extends Activity {
         });
         box.addView(fs, lpMatch());
 
+        addSettingSeek(box, t, "Brillo propio (0 = del teléfono)", 0, 100, prefs.getInt("brightness", 0), "brightness", "%");
+        addSettingSeek(box, t, "Meta diaria de lectura", 5, 180, prefs.getInt("dailyGoalMin", 20), "dailyGoalMin", " min");
+        CheckBox vol = new CheckBox(this);
+        vol.setText("Pasar página con botones de volumen");
+        vol.setTextColor(t.text);
+        vol.setChecked(prefs.getBoolean("volumeKeys", false));
+        vol.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("volumeKeys", checked).apply());
+        box.addView(vol, lpMatch());
+        CheckBox night = new CheckBox(this);
+        night.setText("Modo noche automático (19:00–07:00)");
+        night.setTextColor(t.text);
+        night.setChecked(prefs.getBoolean("autoNight", false));
+        night.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("autoNight", checked).apply());
+        box.addView(night, lpMatch());
+        CheckBox dbl = new CheckBox(this);
+        dbl.setText("Manga/cómic: doble página en CBZ");
+        dbl.setTextColor(t.text);
+        dbl.setChecked(prefs.getBoolean("doublePage", false));
+        dbl.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("doublePage", checked).apply());
+        box.addView(dbl, lpMatch());
+
         new AlertDialog.Builder(this).setTitle("Aa · Ajustes de lectura").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> {
                     saveReaderPosition();
@@ -1830,6 +1981,7 @@ public class MainActivity extends Activity {
         int margin = prefs.getInt("margin", 22);
         readerText.setPadding(dp(margin), dp(18), dp(margin), dp(60));
         readerText.setTextColor(t.text);
+        applyBrightness();
     }
 
     // ---------- Voz (TTS) ----------
@@ -1974,6 +2126,265 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 handler.post(() -> toast("No se pudo importar el respaldo: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    // ---------- v1.1: colecciones, portada, subrayados, diccionario, respaldo completo ----------
+    private void editCollectionTags(Book b) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(10), dp(22), dp(10));
+        EditText col = new EditText(this);
+        col.setHint("Colección (ej. Novela, Manga, Derecho)");
+        col.setText(b.collection);
+        box.addView(col, lpMatch());
+        EditText tg = new EditText(this);
+        tg.setHint("Etiquetas separadas por coma");
+        tg.setText(b.tags);
+        box.addView(tg, lpMatch());
+        new AlertDialog.Builder(this).setTitle("📁 Colección y etiquetas").setView(box)
+                .setPositiveButton("Guardar", (d, i) -> {
+                    b.collection = col.getText().toString().trim();
+                    b.tags = tg.getText().toString().trim();
+                    saveData(); showLibrary();
+                }).setNegativeButton("Cancelar", null).show();
+    }
+
+    private void pickCover(Book b) {
+        coverTarget = b;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("image/*");
+        startActivityForResult(i, REQ_COVER);
+    }
+    private void applyPickedCover(Uri uri) {
+        new Thread(() -> {
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); if (out.size() > 8*1024*1024) throw new Exception("imagen muy grande"); }
+                }
+                saveCover(coverTarget, out.toByteArray());
+                handler.post(() -> { saveData(); showLibrary(); toast("✓ Portada actualizada"); });
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo usar esa imagen: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private String selectedText() {
+        if (readerText == null) return "";
+        int a = readerText.getSelectionStart(), b = readerText.getSelectionEnd();
+        if (a < 0 || b <= a) return "";
+        return readerText.getText().subSequence(a, b).toString().trim();
+    }
+
+    private void addHighlight() {
+        String sel = selectedText();
+        if (sel.isEmpty()) {
+            toast("Selecciona primero un fragmento del texto (deja presionado) y luego toca 🖍");
+            return;
+        }
+        String[] colors = {"Amarillo", "Verde", "Rosa", "Azul", "Naranja"};
+        new AlertDialog.Builder(this).setTitle("🖍 Subrayar").setItems(colors, (d, i) -> {
+            EditText note = new EditText(this);
+            note.setHint("Nota (opcional)");
+            new AlertDialog.Builder(this).setTitle(colors[i] + ": «" + sel.substring(0, Math.min(80, sel.length())) + "…»")
+                    .setView(note)
+                    .setPositiveButton("Guardar", (d2, j) -> {
+                        Highlight h = new Highlight();
+                        h.bookId = current.id; h.unit = unit; h.text = sel;
+                        h.note = note.getText().toString().trim(); h.color = colors[i];
+                        highlights.add(h); saveData();
+                        toast("✓ Subrayado guardado");
+                    }).setNegativeButton("Cancelar", null).show();
+        }).show();
+    }
+
+    private void bookHighlights() {
+        List<Highlight> mine = new ArrayList<>();
+        for (Highlight h : highlights) if (h.bookId.equals(current.id)) mine.add(h);
+        if (mine.isEmpty()) { toast("Este libro aún no tiene subrayados"); return; }
+        String[] items = new String[mine.size()];
+        for (int i = 0; i < mine.size(); i++) {
+            Highlight h = mine.get(i);
+            items[i] = "🖍 " + h.color + " · Cap. " + (h.unit + 1) + ": «"
+                    + h.text.substring(0, Math.min(70, h.text.length())) + "…»"
+                    + (h.note.isEmpty() ? "" : " — " + h.note);
+        }
+        new AlertDialog.Builder(this).setTitle("Subrayados").setItems(items, (d, i) -> {
+            Highlight h = mine.get(i);
+            new AlertDialog.Builder(this).setTitle("🖍 " + h.color)
+                    .setMessage("«" + h.text + "»" + (h.note.isEmpty() ? "" : "\n\nNota: " + h.note))
+                    .setPositiveButton("Ir al capítulo", (d2, j) -> goToUnit(h.unit, 0))
+                    .setNeutralButton("Eliminar", (d2, j) -> { highlights.remove(h); saveData(); toast("Subrayado eliminado"); })
+                    .setNegativeButton("Cerrar", null).show();
+        }).show();
+    }
+
+    private void allHighlights() {
+        if (highlights.isEmpty()) { toast("Todavía no tienes subrayados"); return; }
+        StringBuilder sb = new StringBuilder();
+        for (Highlight h : highlights) {
+            String title = "Libro eliminado";
+            for (Book b : books) if (b.id.equals(h.bookId)) title = b.title;
+            sb.append("📚 ").append(title).append(" · Cap. ").append(h.unit + 1)
+              .append(" · ").append(h.color).append("\n«").append(h.text).append("»");
+            if (!h.note.isEmpty()) sb.append("\nNota: ").append(h.note);
+            sb.append("\n\n");
+        }
+        new AlertDialog.Builder(this).setTitle("🖍 Subrayados y notas (" + highlights.size() + ")")
+                .setMessage(sb.toString())
+                .setPositiveButton("Compartir / exportar", (d, i) -> {
+                    Intent in = new Intent(Intent.ACTION_SEND);
+                    in.setType("text/plain");
+                    in.putExtra(Intent.EXTRA_SUBJECT, "Mis subrayados — Tu Libro Flow");
+                    in.putExtra(Intent.EXTRA_TEXT, sb.toString());
+                    startActivity(Intent.createChooser(in, "Exportar subrayados"));
+                })
+                .setNegativeButton("Cerrar", null).show();
+    }
+
+    private void dictionarySelection() {
+        String sel = selectedText();
+        if (sel.isEmpty()) { toast("Selecciona primero una palabra o frase"); return; }
+        String word = sel.split("\\s+")[0].replaceAll("[^\\p{L}\\p{N}-]", "");
+        String[] opts = {"📖 Buscar significado de «" + word + "»", "🌐 Traducir selección"};
+        new AlertDialog.Builder(this).setTitle("Diccionario").setItems(opts, (d, i) -> {
+            try {
+                String url = i == 0
+                        ? "https://dle.rae.es/" + Uri.encode(word)
+                        : "https://translate.google.com/?sl=auto&tl=es&text=" + Uri.encode(sel.substring(0, Math.min(500, sel.length()))) + "&op=translate";
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e) { toast("No se pudo abrir el navegador"); }
+        }).show();
+    }
+
+    private void customThemeDialog() {
+        String[][] presets = {
+            {"Crema y naranja", "#FFF7ED", "#FFFFFF", "#2B1608", "#EA580C"},
+            {"Verde suave", "#EAF4E4", "#FFFFFF", "#1E3318", "#3F7A2E"},
+            {"Azul papel", "#EAF1FB", "#FFFFFF", "#12263F", "#2563EB"},
+            {"Rosa suave", "#FDF0F4", "#FFFFFF", "#3B1220", "#DB2777"},
+            {"Negro y dorado", "#111111", "#1E1E1E", "#F7E7BC", "#D4AF37"},
+            {"Morado noche", "#1D1430", "#2A1E45", "#EFE8FF", "#A78BFA"},
+        };
+        String[] names = new String[presets.length];
+        for (int i = 0; i < presets.length; i++) names[i] = presets[i][0];
+        new AlertDialog.Builder(this).setTitle("🎨 Tema personalizado").setItems(names, (d, i) -> {
+            prefs.edit().putBoolean("customTheme", true)
+                    .putInt("customBg", Color.parseColor(presets[i][1]))
+                    .putInt("customSurface", Color.parseColor(presets[i][2]))
+                    .putInt("customText", Color.parseColor(presets[i][3]))
+                    .putInt("customAccent", Color.parseColor(presets[i][4])).apply();
+            showLibrary();
+        }).show();
+    }
+
+    private Book importZipBooks(Uri uri) throws Exception {
+        Book last = null; int count = 0;
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ZipInputStream zin = new ZipInputStream(in)) {
+            ZipEntry e;
+            while ((e = zin.getNextEntry()) != null && count < 50) {
+                if (e.isDirectory()) continue;
+                String name = new File(e.getName()).getName();
+                String lower = name.toLowerCase(Locale.ROOT);
+                String format = null;
+                if (lower.endsWith(".epub")) format = "EPUB";
+                else if (lower.endsWith(".pdf")) format = "PDF";
+                else if (lower.endsWith(".cbz")) format = "CBZ";
+                else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2") || lower.endsWith(".html")) format = "TXT";
+                if (format == null) continue;
+                Book b = new Book();
+                b.format = format;
+                b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html)$", "").replace('_', ' ');
+                b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
+                long total = 0;
+                try (OutputStream out = new FileOutputStream(bookFile(b))) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = zin.read(buf)) > 0) { out.write(buf, 0, n); total += n; if (total > 300L*1024*1024) throw new Exception("libro demasiado grande en el ZIP"); }
+                }
+                b.size = total;
+                try { extractMetadata(b); } catch (Exception ignored) { }
+                books.add(0, b); last = b; count++;
+            }
+        }
+        if (last == null) throw new Exception("el ZIP no traía libros EPUB/PDF/TXT/CBZ");
+        return last;
+    }
+
+    private void exportFullZip() {
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        i.putExtra(Intent.EXTRA_TITLE, "tu-libro-flow-respaldo-completo.zip");
+        startActivityForResult(i, REQ_ZIP_EXPORT);
+    }
+    private void writeFullZip(Uri uri) {
+        new Thread(() -> {
+            try {
+                saveData();
+                try (OutputStream out = getContentResolver().openOutputStream(uri);
+                     ZipOutputStream z = new ZipOutputStream(out)) {
+                    for (String name : new String[]{"library.json", "bookmarks.json", "highlights.json"}) {
+                        File f = new File(getFilesDir(), name);
+                        if (f.exists()) addToZip(z, f, name);
+                    }
+                    File[] bf = booksDir().listFiles();
+                    if (bf != null) for (File f : bf) if (f.isFile()) addToZip(z, f, "books/" + f.getName());
+                    File[] cf = coversDir().listFiles();
+                    if (cf != null) for (File f : cf) if (f.isFile()) addToZip(z, f, "covers/" + f.getName());
+                }
+                handler.post(() -> toast("✓ Respaldo completo ZIP guardado (libros, portadas, progreso, marcadores y subrayados)"));
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo guardar el ZIP: " + e.getMessage()));
+            }
+        }).start();
+    }
+    private void addToZip(ZipOutputStream z, File f, String name) throws Exception {
+        z.putNextEntry(new ZipEntry(name));
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[65536]; int n;
+            while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
+        }
+        z.closeEntry();
+    }
+    private void importFullZipPick() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("application/zip");
+        startActivityForResult(i, REQ_ZIP_IMPORT);
+    }
+    private void readFullZip(Uri uri) {
+        new Thread(() -> {
+            try {
+                int files = 0;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     ZipInputStream zin = new ZipInputStream(in)) {
+                    ZipEntry e;
+                    while ((e = zin.getNextEntry()) != null) {
+                        if (e.isDirectory()) continue;
+                        String name = e.getName().replace('\\', '/');
+                        File dest;
+                        if (name.equals("library.json") || name.equals("bookmarks.json") || name.equals("highlights.json"))
+                            dest = new File(getFilesDir(), name);
+                        else if (name.startsWith("books/")) dest = new File(booksDir(), new File(name).getName());
+                        else if (name.startsWith("covers/")) dest = new File(coversDir(), new File(name).getName());
+                        else continue;
+                        try (OutputStream out = new FileOutputStream(dest)) {
+                            byte[] buf = new byte[65536]; int n; long total = 0;
+                            while ((n = zin.read(buf)) > 0) { out.write(buf, 0, n); total += n; if (total > 500L*1024*1024) throw new Exception("archivo demasiado grande"); }
+                        }
+                        files++;
+                    }
+                }
+                final int ff = files;
+                handler.post(() -> { loadData(); showLibrary(); toast("✓ Respaldo completo importado (" + ff + " archivos)"); });
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo importar el ZIP: " + e.getMessage()));
             }
         }).start();
     }

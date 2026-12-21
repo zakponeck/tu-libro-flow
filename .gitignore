@@ -6,3 +6,4 @@ local.properties
 *.jks
 .build/
 *.apk
+*.idsig
