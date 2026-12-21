@@ -1,0 +1,28 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.zakponeck.tulibroflow'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.zakponeck.tulibroflow'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        consistente {
+            def ks = System.getenv('TLF_KEYSTORE_FILE')
+            if (ks && file(ks).exists()) {
+                storeFile file(ks)
+                storePassword System.getenv('TLF_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('TLF_KEY_ALIAS') ?: 'tulibroflow'
+                keyPassword System.getenv('TLF_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        debug { if (System.getenv('TLF_KEYSTORE_FILE')) signingConfig signingConfigs.consistente }
+        release { if (System.getenv('TLF_KEYSTORE_FILE')) signingConfig signingConfigs.consistente }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
