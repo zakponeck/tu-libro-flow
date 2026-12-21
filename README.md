@@ -2,11 +2,11 @@
 
 Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)**, estilo lector pro: biblioteca con portadas, temas de lectura, marcadores y voz.
 
-Código original desde cero (Java, sin librerías externas). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
+Código original desde cero (Java; única librería externa: junrar para RAR, ver `docs/LICENCIAS.md`). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
-## Funciones v1.2.1
+## Funciones v1.3.0
 
-- **Formatos:** EPUB, PDF, TXT y CBZ, sin conexión. Los libros importados se guardan dentro de la app.
+- **Formatos:** EPUB, PDF, TXT, CBZ, CBR/RAR5, DOCX, ODT, RTF, MOBI (sin DRM), FB2, HTML y Markdown, sin conexión. Los libros importados se guardan dentro de la app.
 - **Biblioteca:** portadas (EPUB/CBZ/PDF), búsqueda por título/autor, filtros (favoritos, formato, terminados), orden, vista lista/cuadrícula, «Continuar leyendo», progreso por libro y menú largo (favorito, terminado, reiniciar, información, eliminar).
 - **Lector de texto (EPUB/TXT):** capítulos con índice ☰, pasar página con ◀ ▶ por pantallas, barra de progreso, texto seleccionable, desplazamiento automático y compartir fragmento.
 - **Lector de páginas (PDF/CBZ):** página por página, zoom de pellizco, doble toque para acercar, arrastre, y modo derecha→izquierda para manga.
@@ -19,12 +19,13 @@ Código original desde cero (Java, sin librerías externas). No copia código ni
 - **Respaldo:** exporta/importa progreso, marcadores y ajustes en JSON (no incluye los archivos de los libros).
 - **v1.1:** subrayados con colores y notas, diccionario/traducción de la selección, colecciones y etiquetas con filtros, cambiar portada, brillo propio, pasar página con volumen, modo noche automático, tema personalizado, doble página manga en CBZ, importar ZIP con varios libros y formatos FB2/HTML/Markdown, respaldo completo ZIP con libros, exportar subrayados, días/meta de lectura y widget «Continuar leyendo».
 - **v1.2:** escaneo automático al iniciar en Download, Documents y carpetas de libros (con acceso a archivos o carpeta elegida), sin duplicar; biblioteca en estanterías bonitas por Seguir leyendo, Favoritos, Recientes y colecciones; vistas Estantería/Cuadrícula/Lista/Compacta, columnas y tamaño de portadas configurables, mostrar/ocultar autor, progreso y formato, y pantalla ⚙ Biblioteca y escaneo.
+- **v1.3 (estilo Moon+ v11 + ReadEra/Moon viable y gratis):** interfaz Material 3 expresiva (botones píldora, tarjetas redondeadas, ripple), modo E-Ink blanco y negro con portadas en gris, centro de voz TTS con MediaSession (pausa/reanudar/saltar desde notificación o centro multimedia, voz, tono, temporizador para dormir y siguiente capítulo automático), widget horizontal con portada que se refresca y barra de progreso, cómics CBR/RAR5 con junrar, EPUB con texto centrado/encabezados/imágenes a tamaño correcto y capítulos grandes sin renderizar a medias, posición conservada al rotar o desplegar (plegables), tocar lados para pasar página y centro para barras, modo enfoque, alineación, guiones, fuente TTF/OTF importada, filtro cálido, invertir/recortar PDF y cómics, editar título/autor/serie, estanterías por autor y serie, buscar en todos los libros, detectar duplicados, catálogos OPDS gratuitos y sincronización de respaldo por WebDAV.
 - Libro de ejemplo incluido para probar sin tener archivos a la mano.
 - Abrir EPUB/PDF/TXT/CBZ desde otras apps («Abrir con»).
 
 ## Límites honestos
 
-- EPUB con DRM no se puede abrir (ningún lector libre puede).
+- EPUB/MOBI con DRM no se puede abrir (ningún lector libre puede). AZW3/KF8, DjVu y DOC antiguo no están soportados; MOBI con compresión HUFF/CDIC tampoco.
 - PDF escaneado se ve como imagen; la búsqueda y la voz son para EPUB/TXT.
 - La voz depende del motor TTS instalado en el teléfono.
 - Primera versión: compilada y firmada, pendiente de prueba en el teléfono.

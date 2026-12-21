@@ -6,13 +6,22 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Paint;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfRenderer;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -24,12 +33,22 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.AlignmentSpan;
+import android.text.style.ImageSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -47,6 +66,10 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.github.junrar.Archive;
+import com.github.junrar.ArchiveOptions;
+import com.github.junrar.rarfile.FileHeader;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -56,6 +79,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -92,6 +117,7 @@ public class MainActivity extends Activity {
     private static final int REQ_ZIP_IMPORT = 1006;
     private static final int REQ_TREE = 1007;
     private static final int REQ_SCAN_PERM = 1008;
+    private static final int REQ_FONT = 1009;
 
     // ---------- Modelos ----------
     static class Book {
@@ -112,6 +138,7 @@ public class MainActivity extends Activity {
         boolean finished = false;
         long readingMillis = 0;
         String collection = "";
+        String series = "";
         String tags = "";
         String sourcePath = "";
 
@@ -123,7 +150,7 @@ public class MainActivity extends Activity {
             o.put("progress", progress); o.put("unit", unit); o.put("unitRatio", unitRatio);
             o.put("totalUnits", totalUnits); o.put("favorite", favorite);
             o.put("finished", finished); o.put("readingMillis", readingMillis);
-            o.put("collection", collection); o.put("tags", tags); o.put("sourcePath", sourcePath);
+            o.put("collection", collection); o.put("tags", tags); o.put("sourcePath", sourcePath); o.put("series", series);
             return o;
         }
         static Book fromJson(JSONObject o) {
@@ -137,7 +164,7 @@ public class MainActivity extends Activity {
             b.totalUnits = o.optInt("totalUnits", 0); b.favorite = o.optBoolean("favorite", false);
             b.finished = o.optBoolean("finished", false); b.readingMillis = o.optLong("readingMillis", 0);
             b.collection = o.optString("collection", ""); b.tags = o.optString("tags", "");
-            b.sourcePath = o.optString("sourcePath", "");
+            b.sourcePath = o.optString("sourcePath", ""); b.series = o.optString("series", "");
             return b;
         }
     }
@@ -194,7 +221,10 @@ public class MainActivity extends Activity {
         new Theme("Verde descanso", 0xFFDCE8D4, 0xFFEAF2E2, 0xFF1E3318, 0xFF5F7A55, 0xFF3F7A2E, 0xFFFFFFFF),
         new Theme("Azul noche", 0xFF0F1B2D, 0xFF182A42, 0xFFE6EEF8, 0xFF93A9C4, 0xFF38BDF8, 0xFF06202E),
         new Theme("Dorado", 0xFF201806, 0xFF2E2208, 0xFFF7E7BC, 0xFFC2A55C, 0xFFD4AF37, 0xFF201806),
+        new Theme("Material 3 expresivo", 0xFFFFF1E6, 0xFFFFFFFF, 0xFF2B1608, 0xFF7A5C48, 0xFFEA580C, 0xFFFFFFFF),
+        new Theme("E-Ink blanco y negro", 0xFFFFFFFF, 0xFFFFFFFF, 0xFF000000, 0xFF444444, 0xFF000000, 0xFFFFFFFF),
     };
+    private static final int THEME_EINK = 9;
 
     private SharedPreferences prefs;
     private final List<Book> books = new ArrayList<>();
@@ -230,8 +260,19 @@ public class MainActivity extends Activity {
     private boolean autoScrolling = false;
     private TextToSpeech tts;
     private boolean ttsReady = false;
+    private MediaSession mediaSession;
+    private final List<String> ttsChunks = new ArrayList<>();
+    private int ttsIndex = 0;
+    private boolean ttsPlaying = false;
+    private TextView ttsStatus;
+    private List<String> chapterHtmls = new ArrayList<>();
+    private List<String> chapterHrefs = new ArrayList<>();
+    private View readerTopBar, readerBottomBar;
+    private boolean barsVisible = true;
 
+    private boolean eink() { return prefs.getBoolean("einkMode", false); }
     private Theme theme() {
+        if (eink()) return THEMES[THEME_EINK];
         if (prefs.getBoolean("customTheme", false)) {
             return new Theme("Personalizado", prefs.getInt("customBg", 0xFFFFF7ED),
                 prefs.getInt("customSurface", 0xFFFFFFFF), prefs.getInt("customText", 0xFF2B1608),
@@ -289,8 +330,25 @@ public class MainActivity extends Activity {
         saveData();
     }
 
+    @Override public void onConfigurationChanged(Configuration newConfig) {
+        // Plegables y rotación: conserva la posición por proporción, no por píxeles.
+        double ratio = current != null ? current.unitRatio : 0;
+        if (current != null && !isPageFormat(current)) {
+            saveReaderPosition();
+            ratio = current.unitRatio;
+        }
+        super.onConfigurationChanged(newConfig);
+        final double ratioF = ratio;
+        handler.postDelayed(() -> {
+            if (current != null) { showReader(); if (!isPageFormat(current)) renderUnit(ratioF); }
+            else showLibrary();
+        }, 80);
+    }
+
     @Override protected void onDestroy() {
         stopAutoScroll();
+        stopTtsCenter();
+        if (mediaSession != null) { mediaSession.setActive(false); mediaSession.release(); }
         if (tts != null) { tts.stop(); tts.shutdown(); }
         closePdf();
         super.onDestroy();
@@ -346,7 +404,16 @@ public class MainActivity extends Activity {
             writeTextFile(new File(getFilesDir(), "highlights.json"), ha.toString());
             Book cont = null;
             for (Book b : books) if (b.lastRead > 0 && !b.finished && (cont == null || b.lastRead > cont.lastRead)) cont = b;
+            String widgetCover = "";
+            if (cont != null && cont.coverName != null && !cont.coverName.isEmpty()) {
+                File cf = new File(coversDir(), cont.coverName);
+                if (cf.exists()) widgetCover = cf.getAbsolutePath();
+            }
             prefs.edit().putString("widgetTitle", cont == null ? "Toca para abrir tu biblioteca" : cont.title)
+                .putString("widgetAuthor", cont == null ? "" : cont.author)
+                .putString("widgetCover", widgetCover)
+                .putString("widgetBookId", cont == null ? "" : cont.id)
+                .putLong("widgetUpdated", System.currentTimeMillis())
                 .putInt("widgetProgress", cont == null ? 0 : (int) Math.round(cont.progress * 100)).apply();
             try { ContinueWidget.updateAll(this); } catch (Exception ignored) { }
         } catch (Exception ignored) { }
@@ -369,7 +436,10 @@ public class MainActivity extends Activity {
 
     private GradientDrawable rounded(int color, int radiusDp) {
         GradientDrawable g = new GradientDrawable();
-        g.setColor(color); g.setCornerRadius(dp(radiusDp));
+        g.setColor(color);
+        // Material 3 expresivo: esquinas más redondeadas; E-Ink: borde negro nítido.
+        g.setCornerRadius(dp(eink() ? Math.min(radiusDp, 6) : Math.max(radiusDp, 16)));
+        if (eink()) g.setStroke(Math.max(1, dp(1)), Color.BLACK);
         return g;
     }
 
@@ -383,9 +453,14 @@ public class MainActivity extends Activity {
     private Button btn(String s, int bg, int fg) {
         Button b = new Button(this);
         b.setText(s); b.setTextColor(fg); b.setAllCaps(false);
-        b.setBackground(rounded(bg, 12));
-        b.setPadding(dp(12), dp(8), dp(12), dp(8));
-        b.setMinHeight(dp(44));
+        b.setBackground(rounded(bg, 20));
+        b.setPadding(dp(16), dp(10), dp(16), dp(10));
+        b.setMinHeight(dp(48));
+        b.setTextSize(15);
+        if (!eink()) {
+            int ripple = Color.argb(48, Color.red(fg), Color.green(fg), Color.blue(fg));
+            b.setForeground(new RippleDrawable(ColorStateList.valueOf(ripple), null, rounded(bg, 20)));
+        }
         return b;
     }
 
@@ -426,8 +501,13 @@ public class MainActivity extends Activity {
     }
 
     private void applyWindow(Theme t) {
-        getWindow().setStatusBarColor(t.accent);
+        getWindow().setStatusBarColor(eink() ? Color.WHITE : t.accent);
         getWindow().setNavigationBarColor(t.bg);
+        int flags = getWindow().getDecorView().getSystemUiVisibility();
+        boolean lightBg = (0.299 * Color.red(t.bg) + 0.587 * Color.green(t.bg) + 0.114 * Color.blue(t.bg)) > 170;
+        if (lightBg || eink()) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        getWindow().getDecorView().setSystemUiVisibility(flags);
         if (prefs.getBoolean("keepScreen", false))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else
@@ -523,7 +603,7 @@ public class MainActivity extends Activity {
         chipsScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        java.util.LinkedHashSet<String> fset = new java.util.LinkedHashSet<>(java.util.Arrays.asList("Todos", "★ Favoritos", "EPUB", "PDF", "TXT", "CBZ", "Terminados"));
+        java.util.LinkedHashSet<String> fset = new java.util.LinkedHashSet<>(java.util.Arrays.asList("Todos", "★ Favoritos", "EPUB", "PDF", "TXT", "Cómics", "DOCX", "MOBI", "Terminados"));
         for (Book bk : books) if (!bk.collection.isEmpty()) fset.add("📁 " + bk.collection);
         String[] filters = fset.toArray(new String[0]);
         for (String f : filters) {
@@ -588,7 +668,9 @@ public class MainActivity extends Activity {
         for (Book b : books) {
             if (filter.equals("★ Favoritos") && !b.favorite) continue;
             if (filter.equals("Terminados") && !b.finished) continue;
-            if ((filter.equals("EPUB") || filter.equals("PDF") || filter.equals("TXT") || filter.equals("CBZ"))
+            if (filter.equals("Cómics") && !(b.format.equals("CBZ") || b.format.equals("CBR"))) continue;
+            if ((filter.equals("EPUB") || filter.equals("PDF") || filter.equals("TXT")
+                    || filter.equals("DOCX") || filter.equals("MOBI"))
                     && !b.format.equals(filter)) continue;
             if (filter.startsWith("📁 ") && !b.collection.equals(filter.substring(3))) continue;
             if (!q.isEmpty() && !(b.title.toLowerCase(Locale.ROOT).contains(q)
@@ -615,7 +697,7 @@ public class MainActivity extends Activity {
         List<Book> vis = visibleBooks();
         if (vis.isEmpty()) {
             TextView empty = tv(books.isEmpty()
-                    ? "Tu biblioteca está vacía.\n\nToca «🔎 Escanear» para buscar EPUB, PDF, TXT y CBZ en tu teléfono, o «＋ Importar libros» para elegirlos manualmente."
+                    ? "Tu biblioteca está vacía.\n\nToca «🔎 Escanear» para buscar EPUB, PDF, TXT, CBZ/CBR, DOCX, ODT, RTF y MOBI en tu teléfono, o «＋ Importar libros» para elegirlos manualmente."
                     : "Ningún libro coincide con el filtro o la búsqueda.", 16, t.muted, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(20), dp(40), dp(20), dp(20));
@@ -638,6 +720,20 @@ public class MainActivity extends Activity {
                 List<Book> inCol = new ArrayList<>();
                 for (Book b : vis) if (b.collection.equals(c)) inCol.add(b);
                 addShelf(list, t, "📁 " + c, inCol);
+            }
+            java.util.LinkedHashSet<String> authors = new java.util.LinkedHashSet<>();
+            for (Book b : vis) if (!b.author.isEmpty()) authors.add(b.author);
+            for (String a : authors) {
+                List<Book> byAuthor = new ArrayList<>();
+                for (Book b : vis) if (b.author.equals(a)) byAuthor.add(b);
+                if (byAuthor.size() > 1) addShelf(list, t, "✍ " + a, byAuthor);
+            }
+            java.util.LinkedHashSet<String> seriesSet = new java.util.LinkedHashSet<>();
+            for (Book b : vis) if (!b.series.isEmpty()) seriesSet.add(b.series);
+            for (String sr : seriesSet) {
+                List<Book> inSeries = new ArrayList<>();
+                for (Book b : vis) if (b.series.equals(sr)) inSeries.add(b);
+                addShelf(list, t, "📚 Serie: " + sr, inSeries);
             }
             list.addView(tv("📚 Todos tus libros", 19, t.text, true));
             GridLayout grid = new GridLayout(this);
@@ -667,12 +763,16 @@ public class MainActivity extends Activity {
         if (bmp != null) {
             ImageView iv = new ImageView(this);
             iv.setImageBitmap(bmp);
+            if (eink()) {
+                ColorMatrix cm = new ColorMatrix(); cm.setSaturation(0);
+                iv.setColorFilter(new ColorMatrixColorFilter(cm));
+            }
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             iv.setBackground(rounded(t.surface, 10));
             frame.addView(iv, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         } else {
-            int[] palette = {0xFFEA580C, 0xFF7C3AED, 0xFF0E7490, 0xFFB91C1C, 0xFF15803D, 0xFFB45309};
+            int[] palette = eink() ? new int[]{0xFF000000, 0xFF333333, 0xFF555555} : new int[]{0xFFEA580C, 0xFF7C3AED, 0xFF0E7490, 0xFFB91C1C, 0xFF15803D, 0xFFB45309};
             int color = palette[Math.abs(b.title.hashCode()) % palette.length];
             TextView ph = tv((b.title.isEmpty() ? "📖" : b.title.substring(0, 1).toUpperCase(Locale.ROOT))
                     + "\n" + (b.author.isEmpty() ? b.format : b.author), 30, Color.WHITE, true);
@@ -854,7 +954,7 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    private boolean isPageFormat(Book b) { return b.format.equals("PDF") || b.format.equals("CBZ"); }
+    private boolean isPageFormat(Book b) { return b.format.equals("PDF") || b.format.equals("CBZ") || b.format.equals("CBR"); }
 
     private String humanSize(long bytes) {
         if (bytes < 1024) return bytes + " B";
@@ -865,7 +965,7 @@ public class MainActivity extends Activity {
     private void bookMenu(Book b) {
         String[] opts = {"Abrir", b.favorite ? "Quitar de favoritos" : "★ Agregar a favoritos",
                 b.finished ? "Marcar como no terminado" : "✓ Marcar terminado",
-                "📁 Colección y etiquetas", "🖼 Cambiar portada",
+                "📁 Colección y etiquetas", "✏ Editar título, autor y serie", "🖼 Cambiar portada",
                 "Reiniciar progreso", "Información", "Eliminar de la biblioteca"};
         new AlertDialog.Builder(this).setTitle(b.title).setItems(opts, (d, i) -> {
             switch (i) {
@@ -873,10 +973,11 @@ public class MainActivity extends Activity {
                 case 1: b.favorite = !b.favorite; saveData(); showLibrary(); break;
                 case 2: b.finished = !b.finished; if (b.finished) b.progress = 1; saveData(); showLibrary(); break;
                 case 3: editCollectionTags(b); break;
-                case 4: pickCover(b); break;
-                case 5: b.progress = 0; b.unit = 0; b.unitRatio = 0; b.finished = false; saveData(); showLibrary(); break;
-                case 6: bookInfo(b); break;
-                case 7: confirmDelete(b); break;
+                case 4: editMetadata(b); break;
+                case 5: pickCover(b); break;
+                case 6: b.progress = 0; b.unit = 0; b.unitRatio = 0; b.finished = false; saveData(); showLibrary(); break;
+                case 7: bookInfo(b); break;
+                case 8: confirmDelete(b); break;
             }
         }).show();
     }
@@ -885,6 +986,8 @@ public class MainActivity extends Activity {
         SimpleDateFormat df = new SimpleDateFormat("d MMM yyyy HH:mm", new Locale("es", "MX"));
         String msg = "Título: " + b.title
                 + "\nAutor: " + (b.author.isEmpty() ? "—" : b.author)
+                + (b.series.isEmpty() ? "" : "\nSerie: " + b.series)
+                + (b.collection.isEmpty() ? "" : "\nColección: " + b.collection)
                 + "\nFormato: " + b.format
                 + "\nTamaño: " + humanSize(b.size)
                 + (b.totalUnits > 0 ? "\n" + (isPageFormat(b) ? "Páginas" : "Capítulos") + ": " + b.totalUnits : "")
@@ -958,6 +1061,11 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".epub")) return "EPUB";
         if (lower.endsWith(".pdf")) return "PDF";
         if (lower.endsWith(".cbz")) return "CBZ";
+        if (lower.endsWith(".cbr") || lower.endsWith(".rar")) return "CBR";
+        if (lower.endsWith(".docx")) return "DOCX";
+        if (lower.endsWith(".odt")) return "ODT";
+        if (lower.endsWith(".rtf")) return "RTF";
+        if (lower.endsWith(".mobi") || lower.endsWith(".azw")) return "MOBI";
         if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2")
                 || lower.endsWith(".html") || lower.endsWith(".htm")) return "TXT";
         return null;
@@ -996,7 +1104,7 @@ public class MainActivity extends Activity {
                     if (size < 10240 || size > 500L * 1024 * 1024) continue;
                     if (format.equals("TXT") && size < 20480) continue;
                     found++;
-                    String title = f.getName().replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "")
+                    String title = f.getName().replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|cbr|rar|docx|odt|rtf|mobi|azw|fb2|html|htm)$", "")
                             .replace('_', ' ').trim();
                     String path;
                     try { path = f.getCanonicalPath(); } catch (Exception e) { path = f.getAbsolutePath(); }
@@ -1085,7 +1193,7 @@ public class MainActivity extends Activity {
                         if (format == null || size < 10240) continue;
                         if (format.equals("TXT") && size < 20480) continue;
                         found++;
-                        String title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "")
+                        String title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|cbr|rar|docx|odt|rtf|mobi|azw|fb2|html|htm)$", "")
                                 .replace('_', ' ').trim();
                         if (alreadyInLibrary("", title, size, format)) continue;
                         Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
@@ -1161,6 +1269,32 @@ public class MainActivity extends Activity {
         custom.setOnClickListener(v -> customThemeDialog());
         box.addView(custom, optionLp());
 
+        TextView m3Head = tv("Material 3 y E-Ink", 17, t.text, true);
+        LinearLayout.LayoutParams mh = lpMatch(); mh.topMargin = dp(20);
+        box.addView(m3Head, mh);
+        box.addView(tv("Interfaz Material 3 expresiva: botones píldora, tarjetas más redondeadas y ripple. El modo E-Ink pone todo en blanco y negro, portadas en gris y bordes nítidos, como tinta electrónica.", 13, t.muted, false));
+        CheckBox einkCheck = new CheckBox(this);
+        einkCheck.setText("🖤 Modo E-Ink (blanco y negro)");
+        einkCheck.setTextColor(t.text);
+        einkCheck.setChecked(eink());
+        einkCheck.setOnCheckedChangeListener((v, checked) -> {
+            prefs.edit().putBoolean("einkMode", checked).apply();
+            toast(checked ? "Modo E-Ink activado" : "Modo E-Ink desactivado");
+        });
+        box.addView(einkCheck, lpMatch());
+        Button opds = btn("🌐 Catálogos OPDS (libros gratis)", t.surface, t.text);
+        opds.setOnClickListener(v -> opdsDialog());
+        box.addView(opds, optionLp());
+        Button webdav = btn("☁ Sincronizar respaldo por WebDAV", t.surface, t.text);
+        webdav.setOnClickListener(v -> webdavDialog());
+        box.addView(webdav, optionLp());
+        Button searchAll = btn("🔍 Buscar en todos los libros", t.surface, t.text);
+        searchAll.setOnClickListener(v -> searchAllBooks());
+        box.addView(searchAll, optionLp());
+        Button dup = btn("🧹 Detectar duplicados", t.surface, t.text);
+        dup.setOnClickListener(v -> showDuplicates());
+        box.addView(dup, optionLp());
+
         new AlertDialog.Builder(this).setTitle("⚙ Biblioteca y escaneo").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> showLibrary()).show();
     }
@@ -1189,6 +1323,10 @@ public class MainActivity extends Activity {
         pm.getMenu().add("🗜 Respaldo completo ZIP (con libros)");
         pm.getMenu().add("📦 Importar respaldo completo ZIP");
         pm.getMenu().add("🖍 Subrayados y notas");
+        pm.getMenu().add("🌐 Catálogos OPDS");
+        pm.getMenu().add("☁ Sincronizar por WebDAV");
+        pm.getMenu().add("🔍 Buscar en todos los libros");
+        pm.getMenu().add("🧹 Detectar duplicados");
         pm.getMenu().add("🎨 Tema personalizado");
         pm.getMenu().add("ℹ Acerca de");
         pm.setOnMenuItemClickListener(item -> {
@@ -1205,6 +1343,10 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🗜")) exportFullZip();
             else if (s.startsWith("📦")) importFullZipPick();
             else if (s.startsWith("🖍")) allHighlights();
+            else if (s.startsWith("🌐")) opdsDialog();
+            else if (s.startsWith("☁")) webdavDialog();
+            else if (s.startsWith("🔍")) searchAllBooks();
+            else if (s.startsWith("🧹")) showDuplicates();
             else about();
             return true;
         });
@@ -1216,7 +1358,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < THEMES.length; i++)
             names[i] = (i == prefs.getInt("theme", 0) ? "✓ " : "") + THEMES[i].name;
         new AlertDialog.Builder(this).setTitle("Tema de lectura").setItems(names, (d, i) -> {
-            prefs.edit().putInt("theme", i).putBoolean("customTheme", false).apply();
+            prefs.edit().putInt("theme", i).putBoolean("customTheme", false).putBoolean("einkMode", i == THEME_EINK).apply();
             after.run();
         }).show();
     }
@@ -1231,32 +1373,47 @@ public class MainActivity extends Activity {
     }
 
     private void showStats() {
-        int epub = 0, pdf = 0, txt = 0, cbz = 0, fav = 0, fin = 0;
+        int epub = 0, pdf = 0, txt = 0, cbz = 0, fav = 0, fin = 0, comic = 0, other = 0;
         long time = 0, size = 0;
         for (Book b : books) {
             switch (b.format) { case "EPUB": epub++; break; case "PDF": pdf++; break;
-                case "CBZ": cbz++; break; default: txt++; }
+                case "CBZ": cbz++; break; case "CBR": comic++; break;
+                case "TXT": txt++; break; default: other++; }
             if (b.favorite) fav++;
             if (b.finished) fin++;
             time += b.readingMillis; size += b.size;
         }
-        String msg = "Libros: " + books.size() + "  (EPUB " + epub + " · PDF " + pdf + " · TXT " + txt + " · CBZ " + cbz + ")"
+        StringBuilder week = new StringBuilder();
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        SimpleDateFormat dayFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+        SimpleDateFormat labelFmt = new SimpleDateFormat("EEE", new Locale("es", "MX"));
+        for (int d = 6; d >= 0; d--) {
+            java.util.Calendar c = (java.util.Calendar) cal.clone();
+            c.add(java.util.Calendar.DAY_OF_YEAR, -d);
+            long ms = prefs.getLong("readMs_" + dayFmt.format(c.getTime()), 0);
+            int blocks = (int) Math.min(10, ms / 60000 / Math.max(1, prefs.getInt("dailyGoalMin", 20) / 10));
+            week.append("\n").append(labelFmt.format(c.getTime())).append(" ");
+            for (int i = 0; i < 10; i++) week.append(i < blocks ? "█" : "░");
+            week.append(" ").append(ms / 60000).append(" min");
+        }
+        String msg = "Libros: " + books.size() + "  (EPUB " + epub + " · PDF " + pdf + " · TXT " + txt + " · CBZ " + cbz + " · CBR " + comic + " · otros " + other + ")"
                 + "\nFavoritos: " + fav + " · Terminados: " + fin
                 + "\nMarcadores: " + bookmarks.size()
                 + "\nTiempo total de lectura: " + humanTime(time)
                 + "\nSubrayados: " + highlights.size()
                 + "\nDías de lectura registrados: " + prefs.getStringSet("readingDays", new HashSet<>()).size()
                 + " · Meta diaria: " + prefs.getInt("dailyGoalMin", 20) + " min"
-                + "\nEspacio usado por libros: " + humanSize(size);
+                + "\nEspacio usado por libros: " + humanSize(size)
+                + "\n\nÚltimos 7 días:" + week;
         new AlertDialog.Builder(this).setTitle("📊 Estadísticas").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
     private void about() {
-        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.2.0")
+        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.3.0")
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
-                        + "Lee EPUB, PDF, TXT y CBZ sin conexión, con biblioteca, portadas, temas, "
-                        + "marcadores, búsqueda dentro del libro y lectura en voz alta.\n\n"
+                        + "Lee EPUB, PDF, TXT, CBZ/CBR (RAR5), DOCX, ODT, RTF y MOBI sin conexión, con biblioteca Material 3, modo E-Ink, OPDS, WebDAV, temas, "
+                        + "marcadores, búsqueda en todos los libros y lectura en voz alta con controles MediaSession.\n\n"
                         + "Código original; no copia código ni recursos de Moon+ Reader.")
                 .setPositiveButton("Cerrar", null).show();
     }
@@ -1269,7 +1426,11 @@ public class MainActivity extends Activity {
         i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
                 "application/epub+zip", "application/pdf", "text/plain",
-                "application/x-cbz", "application/vnd.comicbook+zip", "application/zip", "application/x-fictionbook+xml", "text/html", "text/markdown"});
+                "application/x-cbz", "application/vnd.comicbook+zip", "application/x-cbr", "application/vnd.comicbook-rar",
+                "application/vnd.rar", "application/x-rar-compressed", "application/zip",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.oasis.opendocument.text", "application/rtf", "application/x-mobipocket-ebook",
+                "application/x-fictionbook+xml", "text/html", "text/markdown"});
         startActivityForResult(i, REQ_IMPORT);
     }
 
@@ -1293,6 +1454,8 @@ public class MainActivity extends Activity {
             writeFullZip(data.getData());
         } else if (req == REQ_ZIP_IMPORT && data.getData() != null) {
             readFullZip(data.getData());
+        } else if (req == REQ_FONT && data.getData() != null) {
+            importFont(data.getData());
         } else if (req == REQ_TREE && data.getData() != null) {
             Uri tree = data.getData();
             try {
@@ -1346,18 +1509,23 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".epub")) format = "EPUB";
         else if (lower.endsWith(".pdf")) format = "PDF";
         else if (lower.endsWith(".cbz")) format = "CBZ";
-else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2") || lower.endsWith(".html") || lower.endsWith(".htm")) format = "TXT";
+        else if (lower.endsWith(".cbr") || lower.endsWith(".rar")) format = "CBR";
+        else if (lower.endsWith(".docx")) format = "DOCX";
+        else if (lower.endsWith(".odt")) format = "ODT";
+        else if (lower.endsWith(".rtf")) format = "RTF";
+        else if (lower.endsWith(".mobi") || lower.endsWith(".azw")) format = "MOBI";
+        else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2") || lower.endsWith(".html") || lower.endsWith(".htm")) format = "TXT";
         else if (lower.endsWith(".zip")) return importZipBooks(uri);
         else {
             String mime = getContentResolver().getType(uri);
             if ("application/pdf".equals(mime)) format = "PDF";
             else if ("application/epub+zip".equals(mime)) format = "EPUB";
             else if (mime != null && mime.startsWith("text/")) format = "TXT";
-            else throw new Exception("formato no soportado (usa EPUB, PDF, TXT, CBZ, FB2, HTML o ZIP con libros)");
+            else throw new Exception("formato no soportado (usa EPUB, PDF, TXT, CBZ/CBR, DOCX, ODT, RTF, MOBI, FB2, HTML o ZIP con libros)");
         }
         Book b = new Book();
         b.format = format;
-        b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "").replace('_', ' ');
+        b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|cbr|rar|docx|odt|rtf|mobi|azw|fb2|html|htm)$", "").replace('_', ' ');
         b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
         File dest = bookFile(b);
         long total = 0;
@@ -1384,11 +1552,12 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                 if (p.coverBytes != null) saveCover(b, p.coverBytes);
                 break;
             }
-            case "CBZ": {
-                List<String> imgs = cbzImages(f);
+            case "CBZ":
+            case "CBR": {
+                List<String> imgs = comicImages(b, f);
                 b.totalUnits = imgs.size();
                 if (!imgs.isEmpty()) {
-                    byte[] bytes = readZipEntry(f, imgs.get(0), 8 * 1024 * 1024);
+                    byte[] bytes = readComicEntry(b, f, imgs.get(0), 8 * 1024 * 1024);
                     if (bytes != null) saveCover(b, bytes);
                 }
                 break;
@@ -1494,6 +1663,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         List<String> chapterHrefs = new ArrayList<>();
         List<String> chapterTitles = new ArrayList<>();
         List<String> chapterTexts = new ArrayList<>();
+        List<String> chapterHtmls = new ArrayList<>();
         byte[] coverBytes = null;
     }
 
@@ -1522,7 +1692,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                 byte[] buf = new byte[65536]; int n;
                 while ((n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
-                    if (out.size() > 4 * 1024 * 1024) break;
+                    if (out.size() > 24 * 1024 * 1024) break; // capítulos grandes: no renderizar a medias
                 }
                 return out.toString("UTF-8");
             }
@@ -1606,6 +1776,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                     String title = firstHeading(html);
                     p.chapterTitles.add(title.isEmpty() ? "Capítulo " + idx : title);
                     p.chapterTexts.add(text.isEmpty() ? "(capítulo sin texto)" : text);
+                    p.chapterHtmls.add(html == null ? "" : html);
                 }
             }
             if (p.chapterHrefs.isEmpty()) throw new Exception("EPUB sin capítulos legibles");
@@ -1700,8 +1871,8 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
             }
             bytes = out.toByteArray();
         }
-        String text;
-        try {
+        String text = specialText(bytes);
+        if (text == null) try {
             text = StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                     .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
@@ -1787,26 +1958,30 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
             try {
                 List<String> titles = new ArrayList<>(), texts = new ArrayList<>();
                 List<String> imgs = new ArrayList<>();
+                List<String> htmls = new ArrayList<>(), hrefs = new ArrayList<>();
                 int total;
                 switch (b.format) {
                     case "EPUB": {
                         ParsedEpub p = parseEpub(f, true);
                         titles = p.chapterTitles; texts = p.chapterTexts;
+                        htmls = p.chapterHtmls; hrefs = p.chapterHrefs;
                         total = texts.size();
                         break;
                     }
-                    case "CBZ": imgs = cbzImages(f); total = imgs.size(); break;
+                    case "CBZ":
+                    case "CBR": imgs = comicImages(b, f); total = imgs.size(); break;
                     case "PDF": total = -1; break; // se abre en hilo principal
                     default: {
                         for (String[] ch : parseTxt(f)) { titles.add(ch[0]); texts.add(ch[1]); }
                         total = texts.size();
                     }
                 }
-                final List<String> titlesF = titles, textsF = texts, imgsF = imgs;
+                final List<String> titlesF = titles, textsF = texts, imgsF = imgs, htmlsF = htmls, hrefsF = hrefs;
                 final int totalF = total;
                 handler.post(() -> {
                     current = b;
                     chapterTitles = titlesF; chapterTexts = textsF; cbzEntries = imgsF;
+                    chapterHtmls = htmlsF; chapterHrefs = hrefsF;
                     if (b.format.equals("PDF")) {
                         try {
                             closePdf();
@@ -1845,13 +2020,17 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
     private void exitReader() {
         saveReaderPosition();
         if (current != null && readerStart > 0) {
-            current.readingMillis += System.currentTimeMillis() - readerStart;
+            long sessionMs = System.currentTimeMillis() - readerStart;
+            current.readingMillis += sessionMs;
+            String todayKey = "readMs_" + new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date());
+            prefs.edit().putLong(todayKey, prefs.getLong(todayKey, 0) + sessionMs).apply();
             java.util.Set<String> days = new HashSet<>(prefs.getStringSet("readingDays", new HashSet<>()));
             days.add(new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new Date()));
             prefs.edit().putStringSet("readingDays", days).apply();
         }
         readerStart = 0;
         stopAutoScroll();
+        stopTtsCenter();
         if (tts != null) tts.stop();
         closePdf();
         saveData();
@@ -1886,6 +2065,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(t.bg);
+        barsVisible = !prefs.getBoolean("focusMode", false);
 
         // Barra superior
         LinearLayout top = new LinearLayout(this);
@@ -1911,6 +2091,8 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         Button more = btn("⋮", t.surface, t.text);
         more.setOnClickListener(v -> readerMenu(v));
         top.addView(more, lpWrap());
+        readerTopBar = top;
+        top.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
         root.addView(top, lpMatch());
 
         // Contenido
@@ -1931,6 +2113,8 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
             ((LinearLayout.LayoutParams) readerScroll.getLayoutParams()).weight = 1;
             pageImage = null;
         }
+
+        attachTapZones(isPageFormat(current) ? pageImage : readerScroll);
 
         // Barra inferior
         LinearLayout bottom = new LinearLayout(this);
@@ -1968,6 +2152,8 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         LinearLayout tools = new LinearLayout(this);
         tools.setOrientation(LinearLayout.HORIZONTAL);
         tools.setGravity(Gravity.CENTER);
+        readerBottomBar = bottom;
+        bottom.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
         String[][] toolDefs = isPageFormat(current)
                 ? new String[][]{{"🔖", "bm"}, {"Aa", "aa"}, {"⛶", "fs"}, {"⇄", "rtl"}}
                 : new String[][]{{"☰", "toc"}, {"🔖", "bm"}, {"🖍", "hl"}, {"🔊", "tts"}, {"🔍", "search"}, {"Aa", "aa"}};
@@ -1984,8 +2170,54 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         root.addView(bottom, lpMatch());
 
         applySystemInsets(root);
-        setContentView(root);
+        int warm = prefs.getInt("warmFilter", 0);
+        if (warm > 0 && !eink()) {
+            FrameLayout wrap = new FrameLayout(this);
+            wrap.addView(root, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            View overlay = new View(this);
+            overlay.setBackgroundColor(Color.argb(Math.min(110, warm * 3), 255, 140, 0));
+            overlay.setClickable(false);
+            wrap.addView(overlay, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            setContentView(wrap);
+        } else {
+            setContentView(root);
+        }
         renderUnit(current.unitRatio);
+    }
+
+    private void toggleBars() {
+        barsVisible = !barsVisible;
+        if (readerTopBar != null) readerTopBar.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
+        if (readerBottomBar != null) readerBottomBar.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
+    }
+    private void attachTapZones(View v) {
+        if (v == null) return;
+        final float[] down = new float[2];
+        final long[] downAt = new long[1];
+        v.setOnTouchListener((view, e) -> {
+            if (!prefs.getBoolean("tapZones", true)) return false;
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                down[0] = e.getX(); down[1] = e.getY(); downAt[0] = System.currentTimeMillis();
+                return false;
+            }
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                long dt = System.currentTimeMillis() - downAt[0];
+                float dx = Math.abs(e.getX() - down[0]), dy = Math.abs(e.getY() - down[1]);
+                if (dt < 280 && dx < dp(18) && dy < dp(18)
+                        && (readerText == null || readerText.getSelectionStart() < 0
+                            || readerText.getSelectionStart() == readerText.getSelectionEnd())) {
+                    float x = e.getX();
+                    int w = view.getWidth();
+                    if (x < w * 0.25f) stepUnit(rtl && isPageFormat(current) ? 1 : -1);
+                    else if (x > w * 0.75f) stepUnit(rtl && isPageFormat(current) ? -1 : 1);
+                    else toggleBars();
+                    return true;
+                }
+            }
+            return false;
+        });
     }
 
     private void readerTool(String action) {
@@ -2079,11 +2311,17 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
             readerText.setLineSpacing(0, line);
             readerText.setTextColor(t.text);
             readerText.setBackgroundColor(t.bg);
-            int fam = prefs.getInt("fontFamily", 0);
-            readerText.setTypeface(fam == 1 ? Typeface.SANS_SERIF
-                    : fam == 2 ? Typeface.MONOSPACE : Typeface.SERIF);
+            readerText.setTypeface(readerTypeface());
+            applyAlignment(readerText);
             String title = unit < chapterTitles.size() ? chapterTitles.get(unit) : "";
-            readerText.setText((title.isEmpty() ? "" : title + "\n\n") + chapterTexts.get(unit));
+            if (current.format.equals("EPUB") && unit < chapterHtmls.size()
+                    && !chapterHtmls.get(unit).isEmpty()) {
+                // Render completo: centrado, encabezados e imágenes a tamaño correcto.
+                readerText.setText(epubRichText(chapterHtmls.get(unit),
+                        unit < chapterHrefs.size() ? chapterHrefs.get(unit) : ""));
+            } else {
+                readerText.setText((title.isEmpty() ? "" : title + "\n\n") + chapterTexts.get(unit));
+            }
             readerScroll.post(() -> {
                 int max = readerText.getHeight() - readerScroll.getHeight();
                 readerScroll.scrollTo(0, max > 0 ? (int) (max * ratio) : 0);
@@ -2099,8 +2337,8 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         new Thread(() -> {
             Bitmap bmp = null;
             try {
-                if (b.format.equals("CBZ")) {
-                    byte[] bytes = readZipEntry(bookFile(b), cbzEntries.get(page), 24 * 1024 * 1024);
+                if (b.format.equals("CBZ") || b.format.equals("CBR")) {
+                    byte[] bytes = readComicEntry(b, bookFile(b), cbzEntries.get(page), 24 * 1024 * 1024);
                     if (bytes != null) {
                         BitmapFactory.Options o = new BitmapFactory.Options();
                         o.inJustDecodeBounds = true;
@@ -2110,7 +2348,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                         o.inJustDecodeBounds = false; o.inSampleSize = sample;
                         bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
                         if (prefs.getBoolean("doublePage", false) && page + 1 < cbzEntries.size() && bmp != null) {
-                            byte[] b2 = readZipEntry(bookFile(b), cbzEntries.get(page + 1), 24 * 1024 * 1024);
+                            byte[] b2 = readComicEntry(b, bookFile(b), cbzEntries.get(page + 1), 24 * 1024 * 1024);
                             Bitmap second = b2 == null ? null : BitmapFactory.decodeByteArray(b2, 0, b2.length, o);
                             if (second != null) {
                                 int h = Math.max(bmp.getHeight(), second.getHeight());
@@ -2136,6 +2374,25 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                     }
                 }
             } catch (Exception ignored) { }
+            if (bmp != null && prefs.getBoolean("pageCrop", false)) {
+                int cx = (int) (bmp.getWidth() * 0.04), cy = (int) (bmp.getHeight() * 0.04);
+                if (bmp.getWidth() - cx * 2 > 50 && bmp.getHeight() - cy * 2 > 50)
+                    bmp = Bitmap.createBitmap(bmp, cx, cy, bmp.getWidth() - cx * 2, bmp.getHeight() - cy * 2);
+            }
+            if (bmp != null && (prefs.getBoolean("pageInvert", false) || eink())) {
+                Bitmap outBmp = Bitmap.createBitmap(bmp.getWidth(), bmp.getHeight(), Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas cv = new android.graphics.Canvas(outBmp);
+                Paint paint = new Paint();
+                ColorMatrix cm = new ColorMatrix();
+                if (prefs.getBoolean("pageInvert", false) && !eink()) {
+                    cm.set(new float[]{-1,0,0,0,255, 0,-1,0,0,255, 0,0,-1,0,255, 0,0,0,1,0});
+                } else {
+                    cm.setSaturation(0);
+                }
+                paint.setColorFilter(new ColorMatrixColorFilter(cm));
+                cv.drawBitmap(bmp, 0, 0, paint);
+                bmp = outBmp;
+            }
             final Bitmap bmpF = bmp;
             handler.post(() -> {
                 if (current == b && unit == page && pageImage != null) {
@@ -2425,8 +2682,65 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         night.setChecked(prefs.getBoolean("autoNight", false));
         night.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("autoNight", checked).apply());
         box.addView(night, lpMatch());
+        String[] aligns = {"Izquierda", "Justificado", "Centro", "Derecha"};
+        Button alignBtn = btn("Alineación: " + aligns[prefs.getInt("textAlign", 1)], t.surface, t.text);
+        alignBtn.setOnClickListener(v -> {
+            int next = (prefs.getInt("textAlign", 1) + 1) % aligns.length;
+            prefs.edit().putInt("textAlign", next).apply();
+            alignBtn.setText("Alineación: " + aligns[next]);
+            applyTextSettings();
+        });
+        box.addView(alignBtn, optionLp());
+        Button fontBtn = btn(prefs.getBoolean("customFont", false)
+                ? "🔤 Fuente importada activa (toca para quitar)" : "🔤 Importar fuente TTF/OTF", t.surface, t.text);
+        fontBtn.setOnClickListener(v -> {
+            if (prefs.getBoolean("customFont", false)) {
+                prefs.edit().putBoolean("customFont", false).apply();
+                fontBtn.setText("🔤 Importar fuente TTF/OTF");
+                applyTextSettings();
+            } else {
+                Intent fi = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                fi.addCategory(Intent.CATEGORY_OPENABLE);
+                fi.setType("*/*");
+                startActivityForResult(fi, REQ_FONT);
+            }
+        });
+        box.addView(fontBtn, optionLp());
+        addSettingSeek(box, t, "Filtro cálido nocturno", 0, 40, prefs.getInt("warmFilter", 0), "warmFilter", "%");
+        CheckBox tap = new CheckBox(this);
+        tap.setText("Tocar lados para pasar página, centro para barras");
+        tap.setTextColor(t.text);
+        tap.setChecked(prefs.getBoolean("tapZones", true));
+        tap.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("tapZones", checked).apply());
+        box.addView(tap, lpMatch());
+        CheckBox focus = new CheckBox(this);
+        focus.setText("Modo enfoque (barras ocultas al abrir)");
+        focus.setTextColor(t.text);
+        focus.setChecked(prefs.getBoolean("focusMode", false));
+        focus.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("focusMode", checked).apply());
+        box.addView(focus, lpMatch());
+        CheckBox hyph = new CheckBox(this);
+        hyph.setText("Separación de sílabas (guiones)");
+        hyph.setTextColor(t.text);
+        hyph.setChecked(prefs.getBoolean("hyphenation", true));
+        hyph.setOnCheckedChangeListener((v, checked) -> {
+            prefs.edit().putBoolean("hyphenation", checked).apply(); applyTextSettings();
+        });
+        box.addView(hyph, lpMatch());
+        CheckBox invert = new CheckBox(this);
+        invert.setText("PDF/cómic: invertir colores (noche)");
+        invert.setTextColor(t.text);
+        invert.setChecked(prefs.getBoolean("pageInvert", false));
+        invert.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("pageInvert", checked).apply());
+        box.addView(invert, lpMatch());
+        CheckBox crop = new CheckBox(this);
+        crop.setText("PDF/cómic: recortar márgenes");
+        crop.setTextColor(t.text);
+        crop.setChecked(prefs.getBoolean("pageCrop", false));
+        crop.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("pageCrop", checked).apply());
+        box.addView(crop, lpMatch());
         CheckBox dbl = new CheckBox(this);
-        dbl.setText("Manga/cómic: doble página en CBZ");
+        dbl.setText("Manga/cómic: doble página en CBZ/CBR");
         dbl.setTextColor(t.text);
         dbl.setChecked(prefs.getBoolean("doublePage", false));
         dbl.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("doublePage", checked).apply());
@@ -2465,75 +2779,285 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         Theme t = theme();
         readerText.setTextSize(prefs.getInt("fontSize", 18));
         readerText.setLineSpacing(0, prefs.getInt("lineSpacing", 145) / 100f);
-        int fam = prefs.getInt("fontFamily", 0);
-        readerText.setTypeface(fam == 1 ? Typeface.SANS_SERIF
-                : fam == 2 ? Typeface.MONOSPACE : Typeface.SERIF);
+        readerText.setTypeface(readerTypeface());
+        applyAlignment(readerText);
         int margin = prefs.getInt("margin", 22);
         readerText.setPadding(dp(margin), dp(18), dp(margin), dp(60));
         readerText.setTextColor(t.text);
         applyBrightness();
     }
 
-    // ---------- Voz (TTS) ----------
+    private void applyAlignment(TextView tv) {
+        int align = prefs.getInt("textAlign", 1); // 0 izq, 1 justificado, 2 centro, 3 der
+        if (Build.VERSION.SDK_INT >= 26) {
+            tv.setJustificationMode(align == 1
+                    ? Layout.JUSTIFICATION_MODE_INTER_WORD : Layout.JUSTIFICATION_MODE_NONE);
+            tv.setHyphenationFrequency(prefs.getBoolean("hyphenation", true)
+                    ? Layout.HYPHENATION_FREQUENCY_NORMAL : Layout.HYPHENATION_FREQUENCY_NONE);
+        }
+        tv.setGravity(align == 2 ? Gravity.CENTER_HORIZONTAL
+                : align == 3 ? Gravity.END : Gravity.START);
+    }
+
+    // ---------- Voz (TTS) con centro MediaSession ----------
     private void initTts() {
+        mediaSession = new MediaSession(this, "TuLibroFlowTTS");
+        mediaSession.setCallback(new MediaSession.Callback() {
+            @Override public void onPlay() { resumeTts(); }
+            @Override public void onPause() { pauseTts(); }
+            @Override public void onStop() { stopTtsCenter(); }
+            @Override public void onSkipToNext() { skipTts(1); }
+            @Override public void onSkipToPrevious() { skipTts(-1); }
+        });
+        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         tts = new TextToSpeech(this, status -> {
             ttsReady = status == TextToSpeech.SUCCESS;
             if (ttsReady) {
                 int r = tts.setLanguage(new Locale("es", "MX"));
                 if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED)
                     tts.setLanguage(new Locale("es"));
-                tts.setSpeechRate(prefs.getInt("ttsRate", 100) / 100f);
+                applyTtsSettings();
+                String savedVoice = prefs.getString("ttsVoice", "");
+                if (!savedVoice.isEmpty() && tts.getVoices() != null) {
+                    for (Voice v : tts.getVoices())
+                        if (v.getName().equals(savedVoice)) { tts.setVoice(v); break; }
+                }
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override public void onStart(String id) {
+                        handler.post(() -> updateTtsCenter(true));
+                    }
+                    @Override public void onDone(String id) {
+                        handler.post(() -> {
+                            if (!ttsPlaying) return;
+                            if (ttsIndex < ttsChunks.size() - 1) {
+                                ttsIndex++;
+                                speakTtsChunk();
+                            } else if (unit < chapterTexts.size() - 1
+                                    && prefs.getBoolean("ttsAutoNext", true)) {
+                                goToUnit(unit + 1, 0);
+                                handler.postDelayed(() -> speakChapter(), 350);
+                            } else {
+                                ttsPlaying = false;
+                                updateTtsCenter(false);
+                                toast("🔊 Fin de la lectura");
+                            }
+                        });
+                    }
+                    @Override public void onError(String id) {
+                        handler.post(() -> { ttsPlaying = false; updateTtsCenter(false); });
+                    }
+                });
             }
         });
     }
+    private void applyTtsSettings() {
+        if (!ttsReady) return;
+        tts.setSpeechRate(prefs.getInt("ttsRate", 100) / 100f);
+        tts.setPitch(prefs.getInt("ttsPitch", 100) / 100f);
+    }
+    private void updateTtsCenter(boolean playing) {
+        if (mediaSession == null) return;
+        String title = current == null ? "Tu Libro Flow" : current.title;
+        String chapter = unit < chapterTitles.size() ? chapterTitles.get(unit) : "Capítulo " + (unit + 1);
+        mediaSession.setMetadata(new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, chapter)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, "Tu Libro Flow · Voz")
+                .build());
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                | PlaybackState.ACTION_STOP | PlaybackState.ACTION_SKIP_TO_NEXT
+                | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+        mediaSession.setPlaybackState(new PlaybackState.Builder()
+                .setActions(actions)
+                .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                        ttsIndex, 1f)
+                .build());
+        mediaSession.setActive(true);
+        if (ttsStatus != null) {
+            ttsStatus.setText((playing ? "▶ Leyendo" : "⏸ En pausa")
+                    + " · " + chapter + " · parte " + (ttsIndex + 1) + " de "
+                    + Math.max(1, ttsChunks.size())
+                    + "\nControles también en la notificación / centro multimedia del teléfono.");
+        }
+    }
+    private void speakTtsChunk() {
+        if (!ttsReady || ttsIndex >= ttsChunks.size()) return;
+        applyTtsSettings();
+        tts.speak(ttsChunks.get(ttsIndex), TextToSpeech.QUEUE_FLUSH, null, "tlf_" + unit + "_" + ttsIndex);
+        updateTtsCenter(true);
+    }
+    private void pauseTts() {
+        if (tts != null) tts.stop();
+        ttsPlaying = false;
+        updateTtsCenter(false);
+    }
+    private void resumeTts() {
+        if (ttsChunks.isEmpty()) { speakChapter(); return; }
+        ttsPlaying = true;
+        speakTtsChunk();
+    }
+    private void skipTts(int delta) {
+        if (ttsChunks.isEmpty()) return;
+        ttsIndex = Math.max(0, Math.min(ttsChunks.size() - 1, ttsIndex + delta));
+        ttsPlaying = true;
+        if (tts != null) tts.stop();
+        speakTtsChunk();
+    }
+    private void stopTtsCenter() {
+        ttsPlaying = false;
+        handler.removeCallbacks(ttsSleepRunnable);
+        if (tts != null) tts.stop();
+        if (mediaSession != null) updateTtsCenter(false);
+    }
+    private final Runnable ttsSleepRunnable = () -> {
+        stopTtsCenter();
+        toast("🌙 Temporizador de voz: lectura detenida");
+    };
 
     private void ttsDialog() {
         Theme t = theme();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(14), dp(22), dp(14));
-        box.addView(tv(ttsReady
-                ? "Te leo el capítulo actual en voz alta con la voz del teléfono."
-                : "La voz del teléfono todavía no está lista. Espera unos segundos o revisa Ajustes → Accesibilidad → Texto a voz.",
-                15, t.text, false));
+        ttsStatus = tv(ttsReady
+                ? (ttsPlaying ? "▶ Leyendo…" : "Centro de voz listo. Te leo el capítulo actual y sigo con el siguiente.")
+                : "La voz del teléfono todavía no está lista. Revisa Ajustes → Accesibilidad → Texto a voz.",
+                15, t.text, false);
+        box.addView(ttsStatus);
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER);
+        String[][] defs = {{"⏮", "prev"}, {"▶", "play"}, {"⏸", "pause"}, {"⏭", "next"}, {"⏹", "stop"}};
+        for (String[] def : defs) {
+            Button cb = btn(def[0], t.accent, t.onAccent);
+            cb.setTextSize(18);
+            final String action = def[1];
+            cb.setOnClickListener(v -> {
+                switch (action) {
+                    case "prev": skipTts(-1); break;
+                    case "play": resumeTts(); break;
+                    case "pause": pauseTts(); break;
+                    case "next": skipTts(1); break;
+                    case "stop": stopTtsCenter(); break;
+                }
+            });
+            LinearLayout.LayoutParams cp = lp(0, LinearLayout.LayoutParams.WRAP_CONTENT);
+            cp.weight = 1; cp.rightMargin = dp(6);
+            controls.addView(cb, cp);
+        }
+        LinearLayout.LayoutParams ctrlP = lpMatch(); ctrlP.topMargin = dp(14);
+        box.addView(controls, ctrlP);
+
         TextView rateLab = tv("Velocidad: " + prefs.getInt("ttsRate", 100) + "%", 15, t.text, false);
         LinearLayout.LayoutParams rp = lpMatch(); rp.topMargin = dp(16);
         box.addView(rateLab, rp);
         SeekBar rate = new SeekBar(this);
-        rate.setMax(150); // 50% a 200%
+        rate.setMax(150);
         rate.setProgress(prefs.getInt("ttsRate", 100) - 50);
         rate.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 int v = 50 + p;
                 rateLab.setText("Velocidad: " + v + "%");
                 prefs.edit().putInt("ttsRate", v).apply();
-                if (ttsReady) tts.setSpeechRate(v / 100f);
+                applyTtsSettings();
             }
             public void onStartTrackingTouch(SeekBar s) { }
             public void onStopTrackingTouch(SeekBar s) { }
         });
         box.addView(rate, lpMatch());
 
-        new AlertDialog.Builder(this).setTitle("🔊 Leer en voz alta").setView(box)
+        TextView pitchLab = tv("Tono: " + prefs.getInt("ttsPitch", 100) + "%", 15, t.text, false);
+        box.addView(pitchLab, rp);
+        SeekBar pitch = new SeekBar(this);
+        pitch.setMax(100);
+        pitch.setProgress(prefs.getInt("ttsPitch", 100) - 50);
+        pitch.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                int v = 50 + p;
+                pitchLab.setText("Tono: " + v + "%");
+                prefs.edit().putInt("ttsPitch", v).apply();
+                applyTtsSettings();
+            }
+            public void onStartTrackingTouch(SeekBar s) { }
+            public void onStopTrackingTouch(SeekBar s) { }
+        });
+        box.addView(pitch, lpMatch());
+
+        CheckBox autoNext = new CheckBox(this);
+        autoNext.setText("Seguir con el siguiente capítulo");
+        autoNext.setTextColor(t.text);
+        autoNext.setChecked(prefs.getBoolean("ttsAutoNext", true));
+        autoNext.setOnCheckedChangeListener((v, c) -> prefs.edit().putBoolean("ttsAutoNext", c).apply());
+        box.addView(autoNext, lpMatch());
+
+        Button voiceBtn = btn("🗣 Elegir voz del teléfono", t.surface, t.text);
+        voiceBtn.setOnClickListener(v -> pickTtsVoice());
+        box.addView(voiceBtn, optionLp());
+        Button sleepBtn = btn("🌙 Temporizador para dormir", t.surface, t.text);
+        sleepBtn.setOnClickListener(v -> {
+            String[] opts = {"Sin temporizador", "10 minutos", "20 minutos", "30 minutos", "60 minutos"};
+            int[] mins = {0, 10, 20, 30, 60};
+            new AlertDialog.Builder(this).setTitle("🌙 Dormir la voz en…")
+                    .setItems(opts, (d, i) -> {
+                        handler.removeCallbacks(ttsSleepRunnable);
+                        if (mins[i] > 0) {
+                            handler.postDelayed(ttsSleepRunnable, mins[i] * 60_000L);
+                            toast("🌙 La voz se detendrá en " + mins[i] + " minutos");
+                        } else toast("Temporizador cancelado");
+                    }).show();
+        });
+        box.addView(sleepBtn, optionLp());
+        updateTtsCenter(ttsPlaying);
+
+        new AlertDialog.Builder(this).setTitle("🔊 Centro de voz").setView(box)
                 .setPositiveButton("▶ Leer capítulo", (d, i) -> speakChapter())
-                .setNeutralButton("⏹ Detener", (d, i) -> { if (tts != null) tts.stop(); })
-                .setNegativeButton("Cerrar", null).show();
+                .setNegativeButton("Cerrar", (d, i) -> ttsStatus = null)
+                .setOnDismissListener(d -> ttsStatus = null)
+                .show();
+    }
+    private void pickTtsVoice() {
+        if (!ttsReady || tts.getVoices() == null || tts.getVoices().isEmpty()) {
+            toast("No hay voces disponibles en el motor TTS");
+            return;
+        }
+        List<Voice> voices = new ArrayList<>(tts.getVoices());
+        voices.sort((a, b) -> a.getLocale().toString().compareTo(b.getLocale().toString()));
+        String[] names = new String[voices.size()];
+        for (int i = 0; i < voices.size(); i++) {
+            Voice v = voices.get(i);
+            names[i] = v.getLocale().getDisplayName(new Locale("es", "MX")) + " · " + v.getName();
+        }
+        new AlertDialog.Builder(this).setTitle("🗣 Voz").setItems(names, (d, i) -> {
+            tts.setVoice(voices.get(i));
+            prefs.edit().putString("ttsVoice", voices.get(i).getName()).apply();
+            toast("✓ Voz cambiada");
+            if (ttsPlaying) speakTtsChunk();
+        }).show();
     }
 
     private void speakChapter() {
         if (!ttsReady) { toast("La voz aún no está lista"); return; }
         if (unit >= chapterTexts.size()) return;
         String text = chapterTexts.get(unit);
-        tts.stop();
-        tts.setSpeechRate(prefs.getInt("ttsRate", 100) / 100f);
-        int chunk = 3200;
-        boolean first = true;
-        for (int i = 0; i < text.length(); i += chunk) {
-            String part = text.substring(i, Math.min(text.length(), i + chunk));
-            tts.speak(part, first ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD,
-                    null, "cap" + unit + "_" + i);
-            first = false;
+        ttsChunks.clear();
+        // Partes por frases para poder pausar, reanudar y saltar con MediaSession.
+        Matcher m = Pattern.compile("[^.!?…\n]+[.!?…]*\s*").matcher(text);
+        StringBuilder cur = new StringBuilder();
+        while (m.find()) {
+            String part = m.group();
+            if (cur.length() + part.length() > 900 && cur.length() > 0) {
+                ttsChunks.add(cur.toString().trim());
+                cur = new StringBuilder();
+            }
+            cur.append(part);
         }
+        if (cur.length() > 0) ttsChunks.add(cur.toString().trim());
+        if (ttsChunks.isEmpty()) ttsChunks.add(text);
+        ttsIndex = 0;
+        ttsPlaying = true;
+        if (tts != null) tts.stop();
+        speakTtsChunk();
         toast("🔊 Leyendo capítulo " + (unit + 1) + "…");
     }
 
@@ -2619,6 +3143,641 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
             }
         }).start();
     }
+
+
+    // ---------- v1.3: formatos, OPDS, WebDAV y herramientas ----------
+    private List<String> comicImages(Book b, File f) throws Exception {
+        if (b.format.equals("CBR")) return cbrImages(f);
+        return cbzImages(f);
+    }
+    private List<String> cbrImages(File f) throws Exception {
+        List<String> imgs = new ArrayList<>();
+        ArchiveOptions opts = ArchiveOptions.builder().maxDictionarySize(512L * 1024 * 1024).build();
+        try (Archive archive = new Archive(f, opts)) {
+            if (archive.isPasswordProtected()) throw new Exception("el CBR/RAR tiene contraseña");
+            for (FileHeader h : archive.getFileHeaders()) {
+                String name = h.getFileName();
+                if (!h.isDirectory() && name != null && isImage(name) && !name.contains("__MACOSX"))
+                    imgs.add(name);
+            }
+        }
+        imgs.sort((a, b) -> naturalCompare(a, b));
+        if (imgs.isEmpty()) throw new Exception("CBR/RAR sin imágenes (¿es un cómic RAR4/RAR5?)");
+        return imgs;
+    }
+    private byte[] readComicEntry(Book b, File f, String entry, int maxBytes) {
+        if (!b.format.equals("CBR")) return readZipEntry(f, entry, maxBytes);
+        try {
+            ArchiveOptions opts = ArchiveOptions.builder().maxDictionarySize(512L * 1024 * 1024).build();
+            try (Archive archive = new Archive(f, opts)) {
+                for (FileHeader h : archive.getFileHeaders()) {
+                    if (entry.equals(h.getFileName())) {
+                        if (h.isEncrypted()) return null;
+                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        archive.extractFile(h, out);
+                        byte[] bytes = out.toByteArray();
+                        return bytes.length > maxBytes ? null : bytes;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private String specialText(byte[] bytes) {
+        try {
+            if (bytes.length > 4 && bytes[0] == 'P' && bytes[1] == 'K') {
+                // DOCX (word/document.xml) u ODT (content.xml)
+                try (ZipInputStream zin = new ZipInputStream(new java.io.ByteArrayInputStream(bytes))) {
+                    ZipEntry e;
+                    while ((e = zin.getNextEntry()) != null) {
+                        String n = e.getName().toLowerCase(Locale.ROOT);
+                        if (n.equals("word/document.xml") || n.equals("content.xml")) {
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            byte[] buf = new byte[65536]; int r;
+                            while ((r = zin.read(buf)) > 0) { out.write(buf, 0, r); if (out.size() > 24*1024*1024) break; }
+                            String xml = out.toString("UTF-8");
+                            xml = xml.replaceAll("(?i)</(w:p|text:p|text:h)>", "\n\n");
+                            xml = xml.replaceAll("(?i)<(w:tab|text:tab)[^>]*/>", "\t");
+                            xml = xml.replaceAll("(?i)<(w:br|text:line-break)[^>]*/>", "\n");
+                            return decodeEntities(xml.replaceAll("<[^>]+>", ""))
+                                    .replaceAll("[ \t]+", " ").replaceAll("\n{3,}", "\n\n").trim();
+                        }
+                    }
+                }
+                return null;
+            }
+            String head = new String(bytes, 0, Math.min(bytes.length, 16), StandardCharsets.ISO_8859_1);
+            if (head.startsWith("{\\rtf")) return rtfToText(new String(bytes, StandardCharsets.ISO_8859_1));
+            if (bytes.length > 68 && new String(bytes, 60, 8, StandardCharsets.ISO_8859_1).startsWith("BOOKMOBI"))
+                return mobiToText(bytes);
+        } catch (Exception ignored) { }
+        return null;
+    }
+    private String rtfToText(String rtf) {
+        String s = rtf.replaceAll("(?is)\\{\\\\(fonttbl|colortbl|stylesheet|info|pict)[^{}]*(\\{[^{}]*\\}[^{}]*)*\\}", " ");
+        s = s.replaceAll("\\\\par[d]?\\b", "\n\n").replaceAll("\\\\line\\b", "\n").replaceAll("\\\\tab\\b", "\t");
+        Matcher m = Pattern.compile("\\\\'([0-9a-fA-F]{2})").matcher(s);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) m.appendReplacement(sb, Matcher.quoteReplacement(
+                String.valueOf((char) Integer.parseInt(m.group(1), 16))));
+        m.appendTail(sb); s = sb.toString();
+        m = Pattern.compile("\\\\u(-?\\d+)\\??").matcher(s);
+        sb = new StringBuffer();
+        while (m.find()) {
+            int code = Integer.parseInt(m.group(1));
+            if (code < 0) code += 65536;
+            m.appendReplacement(sb, Matcher.quoteReplacement(String.valueOf((char) code)));
+        }
+        m.appendTail(sb);
+        return sb.toString().replaceAll("\\\\[a-zA-Z]+-?\\d* ?", "")
+                .replace("{", "").replace("}", "").replaceAll("\n{3,}", "\n\n").trim();
+    }
+    private int be16(byte[] b, int o) { return ((b[o] & 0xFF) << 8) | (b[o+1] & 0xFF); }
+    private int be32(byte[] b, int o) { return ((b[o]&0xFF)<<24)|((b[o+1]&0xFF)<<16)|((b[o+2]&0xFF)<<8)|(b[o+3]&0xFF); }
+    private String mobiToText(byte[] data) throws Exception {
+        int numRecords = be16(data, 76);
+        if (numRecords < 2) throw new Exception("MOBI sin registros");
+        int[] offsets = new int[numRecords + 1];
+        for (int i = 0; i < numRecords; i++) offsets[i] = be32(data, 78 + i * 8);
+        offsets[numRecords] = data.length;
+        int r0 = offsets[0];
+        int compression = be16(data, r0);
+        int textRecords = be16(data, r0 + 8);
+        int encryption = be16(data, r0 + 12);
+        if (encryption != 0) throw new Exception("MOBI con DRM/cifrado no se puede abrir");
+        // Banderas extra al final de cada registro (MOBI header)
+        int extraFlags = 0;
+        if (r0 + 16 + 4 <= data.length && "MOBI".equals(new String(data, r0 + 16, 4, StandardCharsets.ISO_8859_1))) {
+            int headerLen = be32(data, r0 + 20);
+            int extraPos = r0 + 16 + 0xF0;
+            if (headerLen >= 0xF4 && extraPos + 2 <= data.length) extraFlags = be16(data, extraPos) & 0xFFFE;
+        }
+        ByteArrayOutputStream html = new ByteArrayOutputStream();
+        for (int i = 1; i <= textRecords && i < numRecords; i++) {
+            int start = offsets[i], end = offsets[i + 1];
+            int trim = 0;
+            if (extraFlags != 0 && end > start) {
+                int flags = extraFlags;
+                while (flags > 0) {
+                    if ((flags & 1) != 0) {
+                        int pos = end - 1, size = 0, shift = 0;
+                        while (pos >= start && shift < 28) {
+                            int by = data[pos--] & 0xFF;
+                            size |= (by & 0x7F) << shift; shift += 7;
+                            if ((by & 0x80) != 0) break;
+                        }
+                        trim += size;
+                    }
+                    flags >>= 1;
+                }
+                if ((extraFlags & 1) != 0) trim += 1; // multibyte final aprox.
+            }
+            end = Math.max(start, end - trim);
+            if (compression == 2) html.write(palmDocDecompress(data, start, end));
+            else if (compression == 1) html.write(data, start, end - start);
+            else throw new Exception("MOBI con compresión HUFF/CDIC no soportada");
+            if (html.size() > 24 * 1024 * 1024) break;
+        }
+        String text = new String(html.toByteArray(), StandardCharsets.UTF_8);
+        if (text.contains("\uFFFD")) text = new String(html.toByteArray(), Charset.forName("windows-1252"));
+        text = text.replaceAll("(?i)<mbp:pagebreak[^>]*>", "\n\nCapítulo\n\n");
+        return htmlToText(text);
+    }
+    private byte[] palmDocDecompress(byte[] data, int start, int end) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int i = start;
+        while (i < end) {
+            int c = data[i++] & 0xFF;
+            if (c >= 1 && c <= 8) {
+                int n = Math.min(c, end - i);
+                out.write(data, i, n); i += n;
+            } else if (c < 0x80) {
+                out.write(c);
+            } else if (c >= 0xC0) {
+                out.write(' '); out.write(c ^ 0x80);
+            } else {
+                if (i >= end) break;
+                int c2 = data[i++] & 0xFF;
+                int dist = ((c << 8) | c2) >> 3 & 0x7FF;
+                int len = (c2 & 7) + 3;
+                byte[] cur = out.toByteArray();
+                if (dist == 0 || dist > cur.length) break;
+                for (int k = 0; k < len; k++) {
+                    cur = out.toByteArray();
+                    out.write(cur[cur.length - dist]);
+                }
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private CharSequence epubRichText(String html, String chapterHref) {
+        if (html == null || html.isEmpty()) return "";
+        String clean = Pattern.compile("<(script|style)[^>]*>.*?</\\1>",
+                Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(html).replaceAll(" ");
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        Matcher blocks = Pattern.compile("<(h[1-6]|p|div|li|blockquote)([^>]*)>(.*?)</\\1>",
+                Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(clean);
+        boolean any = false;
+        while (blocks.find()) {
+            any = true;
+            appendEpubBlock(out, blocks.group(1).toLowerCase(Locale.ROOT),
+                    blocks.group(2), blocks.group(3), chapterHref);
+        }
+        if (!any) appendEpubBlock(out, "p", "", clean, chapterHref);
+        return out;
+    }
+    private void appendEpubBlock(SpannableStringBuilder out, String tag, String attrs,
+                                 String inner, String chapterHref) {
+        String lowAttrs = attrs == null ? "" : attrs.toLowerCase(Locale.ROOT);
+        boolean center = lowAttrs.contains("center") || tag.startsWith("h");
+        boolean right = lowAttrs.contains("right") && !center;
+        // Imágenes del bloque, en su propio párrafo centrado y a tamaño correcto.
+        Matcher imgs = Pattern.compile("<img[^>]*>", Pattern.CASE_INSENSITIVE).matcher(inner);
+        List<String> srcs = new ArrayList<>();
+        while (imgs.find()) {
+            String src = attr(imgs.group(), "src");
+            if (src != null) srcs.add(src);
+        }
+        String textInner = imgs.replaceAll(" ");
+        textInner = Pattern.compile("<br\\s*/?>", Pattern.CASE_INSENSITIVE).matcher(textInner).replaceAll("\n");
+        // Negrita/cursiva simples
+        List<Object[]> spans = new ArrayList<>(); // inicio, fin, estilo
+        StringBuilder plain = new StringBuilder();
+        Matcher tokens = Pattern.compile("<(/?)(b|strong|i|em)[^>]*>|([^<]+)|<[^>]+>",
+                Pattern.CASE_INSENSITIVE).matcher(textInner);
+        int boldStart = -1, italicStart = -1;
+        while (tokens.find()) {
+            if (tokens.group(3) != null) {
+                plain.append(decodeEntities(tokens.group(3)));
+            } else if (tokens.group(2) != null) {
+                boolean close = "/".equals(tokens.group(1));
+                String t = tokens.group(2).toLowerCase(Locale.ROOT);
+                if (t.equals("b") || t.equals("strong")) {
+                    if (!close && boldStart < 0) boldStart = plain.length();
+                    if (close && boldStart >= 0) { spans.add(new Object[]{boldStart, plain.length(), Typeface.BOLD}); boldStart = -1; }
+                } else {
+                    if (!close && italicStart < 0) italicStart = plain.length();
+                    if (close && italicStart >= 0) { spans.add(new Object[]{italicStart, plain.length(), Typeface.ITALIC}); italicStart = -1; }
+                }
+            }
+        }
+        String text = plain.toString().replaceAll("[ \t]+", " ").replaceAll("\n[ ]+", "\n").trim();
+        if (!text.isEmpty()) {
+            int start = out.length();
+            out.append(text).append("\n\n");
+            int end = start + text.length();
+            if (center) out.setSpan(new AlignmentSpan.Standard(Layout.Alignment.ALIGN_CENTER),
+                    start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            else if (right) out.setSpan(new AlignmentSpan.Standard(Layout.Alignment.ALIGN_OPPOSITE),
+                    start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (tag.startsWith("h")) {
+                float scale = tag.equals("h1") ? 1.5f : tag.equals("h2") ? 1.32f : 1.18f;
+                out.setSpan(new RelativeSizeSpan(scale), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                out.setSpan(new StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            // Los spans internos se calcularon sobre el texto sin recortar; se aplican
+            // solo si caen dentro del bloque ya recortado (aproximación segura).
+            for (Object[] sp : spans) {
+                int a = start + (Integer) sp[0], b = start + (Integer) sp[1];
+                if (a >= start && b <= end && b > a)
+                    out.setSpan(new StyleSpan((Integer) sp[2]), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        for (String src : srcs) {
+            Bitmap bmp = epubImageBitmap(src, chapterHref);
+            if (bmp == null) continue;
+            int start = out.length();
+            out.append("\uFFFC").append("\n\n");
+            android.graphics.drawable.BitmapDrawable dr =
+                    new android.graphics.drawable.BitmapDrawable(getResources(), bmp);
+            dr.setBounds(0, 0, bmp.getWidth(), bmp.getHeight());
+            if (eink()) {
+                ColorMatrix cm = new ColorMatrix(); cm.setSaturation(0);
+                dr.setColorFilter(new ColorMatrixColorFilter(cm));
+            }
+            out.setSpan(new ImageSpan(dr, ImageSpan.ALIGN_BASELINE), start, start + 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            out.setSpan(new AlignmentSpan.Standard(Layout.Alignment.ALIGN_CENTER),
+                    start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+    }
+    private Bitmap epubImageBitmap(String src, String chapterHref) {
+        try {
+            String base = chapterHref != null && chapterHref.contains("/")
+                    ? chapterHref.substring(0, chapterHref.lastIndexOf('/') + 1) : "";
+            String entry = resolvePath(base, src);
+            byte[] bytes = readZipEntry(bookFile(current), entry, 16 * 1024 * 1024);
+            if (bytes == null) return null;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+            if (o.outWidth <= 0) return null;
+            int avail = getResources().getDisplayMetrics().widthPixels - dp(prefs.getInt("margin", 22) * 2 + 8);
+            int sample = 1;
+            while (o.outWidth / (sample * 2) >= avail) sample *= 2;
+            o.inJustDecodeBounds = false; o.inSampleSize = sample;
+            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
+            if (bmp == null) return null;
+            // Tamaño correcto: nunca deformar; iconos chicos no se estiran a pantalla
+            // completa y las ilustraciones grandes se ajustan al ancho de lectura.
+            int targetW;
+            if (bmp.getWidth() > avail) targetW = avail;
+            else if (bmp.getWidth() >= avail / 2) targetW = bmp.getWidth();
+            else targetW = Math.min(avail, bmp.getWidth() * 2);
+            if (targetW != bmp.getWidth()) {
+                int targetH = Math.max(1, bmp.getHeight() * targetW / bmp.getWidth());
+                bmp = Bitmap.createScaledBitmap(bmp, targetW, targetH, true);
+            }
+            return bmp;
+        } catch (Exception e) { return null; }
+    }
+
+    private void editMetadata(Book b) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(10), dp(22), dp(10));
+        EditText title = new EditText(this); title.setHint("Título"); title.setText(b.title);
+        EditText author = new EditText(this); author.setHint("Autor"); author.setText(b.author);
+        EditText series = new EditText(this); series.setHint("Serie / saga (opcional)"); series.setText(b.series);
+        box.addView(title, lpMatch()); box.addView(author, lpMatch()); box.addView(series, lpMatch());
+        new AlertDialog.Builder(this).setTitle("✏ Editar datos del libro").setView(box)
+                .setPositiveButton("Guardar", (d, i) -> {
+                    if (!title.getText().toString().trim().isEmpty())
+                        b.title = title.getText().toString().trim();
+                    b.author = author.getText().toString().trim();
+                    b.series = series.getText().toString().trim();
+                    if (!b.series.isEmpty() && b.collection.isEmpty()) b.collection = b.series;
+                    saveData(); showLibrary(); toast("✓ Datos actualizados");
+                }).setNegativeButton("Cancelar", null).show();
+    }
+
+    private void importFont(Uri uri) {
+        new Thread(() -> {
+            try {
+                File dir = new File(getFilesDir(), "fonts"); if (!dir.exists()) dir.mkdirs();
+                File dest = new File(dir, "custom-font.ttf");
+                long total = 0;
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; if (total > 20*1024*1024) throw new Exception("fuente demasiado grande"); }
+                }
+                Typeface tf = Typeface.createFromFile(dest);
+                if (tf == null) throw new Exception("no es una fuente TTF/OTF válida");
+                prefs.edit().putBoolean("customFont", true).apply();
+                handler.post(() -> { applyTextSettings(); toast("✓ Fuente importada y aplicada"); });
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo importar la fuente: " + e.getMessage()));
+            }
+        }).start();
+    }
+    private Typeface readerTypeface() {
+        if (prefs.getBoolean("customFont", false)) {
+            File f = new File(getFilesDir(), "fonts/custom-font.ttf");
+            if (f.exists()) {
+                try { return Typeface.createFromFile(f); } catch (Exception ignored) { }
+            }
+        }
+        int fam = prefs.getInt("fontFamily", 0);
+        return fam == 1 ? Typeface.SANS_SERIF : fam == 2 ? Typeface.MONOSPACE : Typeface.SERIF;
+    }
+
+    private void searchAllBooks() {
+        EditText q = new EditText(this);
+        q.setHint("Palabra o frase en todos tus libros…");
+        new AlertDialog.Builder(this).setTitle("🔍 Buscar en todos los libros").setView(q)
+                .setPositiveButton("Buscar", (d, i) -> {
+                    String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
+                    if (needle.isEmpty()) return;
+                    toast("Buscando en tu biblioteca…");
+                    new Thread(() -> {
+                        List<String> labels = new ArrayList<>();
+                        List<Object[]> hits = new ArrayList<>();
+                        for (Book b : new ArrayList<>(books)) {
+                            if (isPageFormat(b) || b.format.equals("PDF")) continue;
+                            try {
+                                List<String> texts = new ArrayList<>();
+                                if (b.format.equals("EPUB")) texts = parseEpub(bookFile(b), true).chapterTexts;
+                                else for (String[] ch : parseTxt(bookFile(b))) texts.add(ch[1]);
+                                for (int c = 0; c < texts.size() && hits.size() < 80; c++) {
+                                    String low = texts.get(c).toLowerCase(Locale.ROOT);
+                                    int pos = low.indexOf(needle);
+                                    if (pos >= 0) {
+                                        int from = Math.max(0, pos - 35);
+                                        int to = Math.min(texts.get(c).length(), pos + needle.length() + 35);
+                                        labels.add("📚 " + b.title + " · Cap. " + (c + 1) + ": …"
+                                                + texts.get(c).substring(from, to).replace("\n", " ") + "…");
+                                        double ratio = texts.get(c).length() > 0
+                                                ? (double) pos / texts.get(c).length() : 0;
+                                        hits.add(new Object[]{b, c, Math.max(0, ratio - 0.02)});
+                                    }
+                                }
+                            } catch (Exception ignored) { }
+                            if (hits.size() >= 80) break;
+                        }
+                        handler.post(() -> {
+                            if (hits.isEmpty()) { toast("Sin resultados en tus libros"); return; }
+                            new AlertDialog.Builder(this).setTitle(hits.size() + " resultado(s)")
+                                    .setItems(labels.toArray(new String[0]), (d2, which) -> {
+                                        Object[] hit = hits.get(which);
+                                        Book b = (Book) hit[0];
+                                        b.unit = (Integer) hit[1];
+                                        b.unitRatio = (Double) hit[2];
+                                        openBook(b);
+                                    }).show();
+                        });
+                    }).start();
+                }).setNegativeButton("Cancelar", null).show();
+    }
+
+    private void showDuplicates() {
+        Map<String, List<Book>> groups = new HashMap<>();
+        for (Book b : books) {
+            String key = b.format + "|" + b.size + "|" + b.title.trim().toLowerCase(Locale.ROOT);
+            groups.computeIfAbsent(key, k -> new ArrayList<>()).add(b);
+        }
+        List<Book> dups = new ArrayList<>();
+        for (List<Book> g : groups.values()) if (g.size() > 1) dups.addAll(g.subList(1, g.size()));
+        if (dups.isEmpty()) { toast("✓ No hay duplicados exactos (mismo título, formato y tamaño)"); return; }
+        StringBuilder sb = new StringBuilder();
+        for (Book b : dups) sb.append("• ").append(b.title).append(" (").append(b.format)
+                .append(", ").append(humanSize(b.size)).append(")\n");
+        new AlertDialog.Builder(this).setTitle("🧹 Duplicados (" + dups.size() + ")")
+                .setMessage("Se conserva la primera copia de cada libro. Se eliminarían:\n\n" + sb)
+                .setPositiveButton("Eliminar duplicados", (d, i) -> {
+                    for (Book b : dups) {
+                        if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
+                        if (!b.coverName.isEmpty()) new File(coversDir(), b.coverName).delete();
+                        bookmarks.removeIf(m -> m.bookId.equals(b.id));
+                        highlights.removeIf(h -> h.bookId.equals(b.id));
+                        books.remove(b);
+                    }
+                    saveData(); showLibrary(); toast("✓ Duplicados eliminados");
+                }).setNegativeButton("Cancelar", null).show();
+    }
+
+    private String httpGet(String url, String user, String pass) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(15000); c.setReadTimeout(30000);
+        c.setRequestProperty("User-Agent", "TuLibroFlow/1.3");
+        if (user != null && !user.isEmpty()) {
+            String auth = android.util.Base64.encodeToString(
+                    (user + ":" + (pass == null ? "" : pass)).getBytes(StandardCharsets.UTF_8),
+                    android.util.Base64.NO_WRAP);
+            c.setRequestProperty("Authorization", "Basic " + auth);
+        }
+        int code = c.getResponseCode();
+        InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        if (in != null) {
+            byte[] buf = new byte[65536]; int n;
+            while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); if (out.size() > 8*1024*1024) break; }
+        }
+        if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+        return out.toString("UTF-8");
+    }
+    private void opdsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(10), dp(22), dp(10));
+        box.addView(tv("Catálogos OPDS gratuitos: pega la URL del catálogo (por ejemplo el de Project Gutenberg o tu servidor Calibre) y descarga EPUB/PDF directo a tu biblioteca.", 14, theme().text, false));
+        EditText url = new EditText(this);
+        url.setHint("https://…/opds");
+        url.setText(prefs.getString("opdsUrl", "https://www.gutenberg.org/ebooks.opds/"));
+        box.addView(url, lpMatch());
+        new AlertDialog.Builder(this).setTitle("🌐 Catálogos OPDS").setView(box)
+                .setPositiveButton("Abrir catálogo", (d, i) -> {
+                    String u = url.getText().toString().trim();
+                    if (u.isEmpty()) return;
+                    prefs.edit().putString("opdsUrl", u).apply();
+                    opdsFetch(u);
+                }).setNegativeButton("Cancelar", null).show();
+    }
+    private void opdsFetch(String url) {
+        toast("Abriendo catálogo OPDS…");
+        new Thread(() -> {
+            try {
+                String xml = httpGet(url, null, null);
+                List<String> labels = new ArrayList<>();
+                List<String[]> links = new ArrayList<>(); // título, href, tipo
+                Matcher entries = Pattern.compile("<entry>(.*?)</entry>",
+                        Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
+                while (entries.find() && labels.size() < 100) {
+                    String entry = entries.group(1);
+                    Matcher tm = Pattern.compile("<title[^>]*>(.*?)</title>",
+                            Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(entry);
+                    String title = tm.find() ? cleanXml(tm.group(1)).trim() : "Sin título";
+                    Matcher lm = Pattern.compile("<link\\s+([^>]*?)/?>", Pattern.CASE_INSENSITIVE).matcher(entry);
+                    String best = null, bestType = "", nav = null;
+                    while (lm.find()) {
+                        String attrs = lm.group(1);
+                        String href = attr(attrs, "href"), type = attr(attrs, "type"), rel = attr(attrs, "rel");
+                        if (href == null) continue;
+                        String low = (type == null ? "" : type.toLowerCase(Locale.ROOT));
+                        String lowHref = href.toLowerCase(Locale.ROOT);
+                        if (low.contains("epub") || lowHref.endsWith(".epub")) { best = href; bestType = "EPUB"; }
+                        else if (best == null && (low.contains("pdf") || lowHref.endsWith(".pdf"))) { best = href; bestType = "PDF"; }
+                        else if (nav == null && low.contains("atom+xml")) nav = href;
+                        else if (nav == null && rel != null && rel.contains("subsection")) nav = href;
+                    }
+                    if (best != null) { labels.add("⬇ " + title + " (" + bestType + ")"); links.add(new String[]{title, best, bestType}); }
+                    else if (nav != null) { labels.add("📁 " + title); links.add(new String[]{title, nav, "NAV"}); }
+                }
+                handler.post(() -> {
+                    if (labels.isEmpty()) { toast("El catálogo no traía libros descargables"); return; }
+                    new AlertDialog.Builder(this).setTitle("🌐 OPDS")
+                            .setItems(labels.toArray(new String[0]), (d, which) -> {
+                                String[] link = links.get(which);
+                                String abs = resolveUrl(url, link[1]);
+                                if (link[2].equals("NAV")) opdsFetch(abs);
+                                else opdsDownload(link[0], abs, link[2]);
+                            }).show();
+                });
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo abrir el OPDS: " + e.getMessage()));
+            }
+        }).start();
+    }
+    private String resolveUrl(String base, String href) {
+        try { return new URL(new URL(base), href).toString(); }
+        catch (Exception e) { return href; }
+    }
+    private void opdsDownload(String title, String url, String format) {
+        toast("Descargando «" + title + "»…");
+        new Thread(() -> {
+            try {
+                Book b = new Book();
+                b.format = format; b.title = title;
+                b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
+                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                c.setConnectTimeout(15000); c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", "TuLibroFlow/1.3");
+                long total = 0;
+                try (InputStream in = c.getInputStream();
+                     OutputStream out = new FileOutputStream(bookFile(b))) {
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n); total += n;
+                        if (total > 300L*1024*1024) throw new Exception("libro demasiado grande");
+                    }
+                }
+                b.size = total;
+                try { extractMetadata(b); } catch (Exception ignored) { }
+                books.add(0, b);
+                handler.post(() -> { saveData(); showLibrary(); toast("✓ «" + b.title + "» agregado desde OPDS"); });
+            } catch (Exception e) {
+                handler.post(() -> toast("No se pudo descargar: " + e.getMessage()));
+            }
+        }).start();
+    }
+
+    private String backupJson() throws Exception {
+        JSONObject root = new JSONObject();
+        root.put("app", "Tu Libro Flow"); root.put("version", 2);
+        JSONArray arr = new JSONArray();
+        for (Book b : books) arr.put(b.toJson());
+        root.put("books", arr);
+        JSONArray marks = new JSONArray();
+        for (Bookmark m : bookmarks) marks.put(m.toJson());
+        root.put("bookmarks", marks);
+        JSONArray hs = new JSONArray();
+        for (Highlight h : highlights) hs.put(h.toJson());
+        root.put("highlights", hs);
+        return root.toString(2);
+    }
+    private int applyBackupJson(String json) throws Exception {
+        JSONObject root = new JSONObject(json);
+        int restored = 0;
+        JSONArray arr = root.optJSONArray("books");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                Book saved = Book.fromJson(arr.getJSONObject(i));
+                for (Book b : books) {
+                    if (b.title.equals(saved.title) && b.format.equals(saved.format)) {
+                        b.progress = saved.progress; b.unit = saved.unit;
+                        b.unitRatio = saved.unitRatio; b.favorite = saved.favorite;
+                        b.finished = saved.finished; b.readingMillis = saved.readingMillis;
+                        b.collection = saved.collection; b.tags = saved.tags; b.series = saved.series;
+                        restored++;
+                    }
+                }
+            }
+        }
+        JSONArray marks = root.optJSONArray("bookmarks");
+        if (marks != null) for (int i = 0; i < marks.length(); i++) {
+            Bookmark m = Bookmark.fromJson(marks.getJSONObject(i));
+            boolean exists = false;
+            for (Bookmark old : bookmarks) if (old.id.equals(m.id)) exists = true;
+            if (!exists) bookmarks.add(m);
+        }
+        JSONArray hs = root.optJSONArray("highlights");
+        if (hs != null) for (int i = 0; i < hs.length(); i++) {
+            Highlight h = Highlight.fromJson(hs.getJSONObject(i));
+            boolean exists = false;
+            for (Highlight old : highlights) if (old.id.equals(h.id)) exists = true;
+            if (!exists) highlights.add(h);
+        }
+        return restored;
+    }
+    private void webdavDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(10), dp(22), dp(10));
+        box.addView(tv("Sincroniza progreso, marcadores y subrayados con tu servidor WebDAV (Nextcloud, ownCloud, etc.). La contraseña no se guarda.", 14, theme().text, false));
+        EditText url = new EditText(this);
+        url.setHint("https://tu-servidor/remote.php/dav/files/usuario/tu-libro-flow.json");
+        url.setText(prefs.getString("webdavUrl", ""));
+        EditText user = new EditText(this);
+        user.setHint("Usuario");
+        user.setText(prefs.getString("webdavUser", ""));
+        EditText pass = new EditText(this);
+        pass.setHint("Contraseña (no se guarda)");
+        pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(url, lpMatch()); box.addView(user, lpMatch()); box.addView(pass, lpMatch());
+        new AlertDialog.Builder(this).setTitle("☁ WebDAV").setView(box)
+                .setPositiveButton("⬆ Subir respaldo", (d, i) -> webdavSync(
+                        url.getText().toString().trim(), user.getText().toString().trim(),
+                        pass.getText().toString(), true))
+                .setNeutralButton("⬇ Bajar respaldo", (d, i) -> webdavSync(
+                        url.getText().toString().trim(), user.getText().toString().trim(),
+                        pass.getText().toString(), false))
+                .setNegativeButton("Cancelar", null).show();
+    }
+    private void webdavSync(String url, String user, String pass, boolean upload) {
+        if (url.isEmpty()) { toast("Pon la URL WebDAV del archivo de respaldo"); return; }
+        prefs.edit().putString("webdavUrl", url).putString("webdavUser", user).apply();
+        toast(upload ? "Subiendo respaldo a WebDAV…" : "Bajando respaldo de WebDAV…");
+        new Thread(() -> {
+            try {
+                if (upload) {
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setRequestMethod("PUT");
+                    c.setDoOutput(true);
+                    c.setConnectTimeout(15000); c.setReadTimeout(30000);
+                    c.setRequestProperty("Content-Type", "application/json");
+                    if (!user.isEmpty()) c.setRequestProperty("Authorization", "Basic "
+                            + android.util.Base64.encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8),
+                            android.util.Base64.NO_WRAP));
+                    try (OutputStream out = c.getOutputStream()) {
+                        out.write(backupJson().getBytes(StandardCharsets.UTF_8));
+                    }
+                    int code = c.getResponseCode();
+                    if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                    handler.post(() -> toast("✓ Respaldo subido a WebDAV"));
+                } else {
+                    String json = httpGet(url, user, pass);
+                    int restored = applyBackupJson(json);
+                    handler.post(() -> { saveData(); showLibrary();
+                        toast("✓ Respaldo WebDAV aplicado: progreso de " + restored + " libro(s)"); });
+                }
+            } catch (Exception e) {
+                handler.post(() -> toast("WebDAV: " + e.getMessage()));
+            }
+        }).start();
+    }
+
 
     // ---------- v1.1: colecciones, portada, subrayados, diccionario, respaldo completo ----------
     private void editCollectionTags(Book b) {
@@ -2786,11 +3945,16 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                 if (lower.endsWith(".epub")) format = "EPUB";
                 else if (lower.endsWith(".pdf")) format = "PDF";
                 else if (lower.endsWith(".cbz")) format = "CBZ";
+                else if (lower.endsWith(".cbr") || lower.endsWith(".rar")) format = "CBR";
+                else if (lower.endsWith(".docx")) format = "DOCX";
+                else if (lower.endsWith(".odt")) format = "ODT";
+                else if (lower.endsWith(".rtf")) format = "RTF";
+                else if (lower.endsWith(".mobi") || lower.endsWith(".azw")) format = "MOBI";
                 else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2") || lower.endsWith(".html")) format = "TXT";
                 if (format == null) continue;
                 Book b = new Book();
                 b.format = format;
-                b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html)$", "").replace('_', ' ');
+                b.title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|cbr|rar|docx|odt|rtf|mobi|azw|fb2|html)$", "").replace('_', ' ');
                 b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
                 long total = 0;
                 try (OutputStream out = new FileOutputStream(bookFile(b))) {
@@ -2802,7 +3966,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                 books.add(0, b); last = b; count++;
             }
         }
-        if (last == null) throw new Exception("el ZIP no traía libros EPUB/PDF/TXT/CBZ");
+        if (last == null) throw new Exception("el ZIP no traía libros compatibles");
         return last;
     }
 
