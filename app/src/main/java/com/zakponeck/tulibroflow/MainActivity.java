@@ -1,9 +1,11 @@
 package com.zakponeck.tulibroflow;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -12,11 +14,15 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.text.Editable;
 import android.text.InputType;
@@ -83,6 +89,8 @@ public class MainActivity extends Activity {
     private static final int REQ_COVER = 1004;
     private static final int REQ_ZIP_EXPORT = 1005;
     private static final int REQ_ZIP_IMPORT = 1006;
+    private static final int REQ_TREE = 1007;
+    private static final int REQ_SCAN_PERM = 1008;
 
     // ---------- Modelos ----------
     static class Book {
@@ -104,6 +112,7 @@ public class MainActivity extends Activity {
         long readingMillis = 0;
         String collection = "";
         String tags = "";
+        String sourcePath = "";
 
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
@@ -113,7 +122,7 @@ public class MainActivity extends Activity {
             o.put("progress", progress); o.put("unit", unit); o.put("unitRatio", unitRatio);
             o.put("totalUnits", totalUnits); o.put("favorite", favorite);
             o.put("finished", finished); o.put("readingMillis", readingMillis);
-            o.put("collection", collection); o.put("tags", tags);
+            o.put("collection", collection); o.put("tags", tags); o.put("sourcePath", sourcePath);
             return o;
         }
         static Book fromJson(JSONObject o) {
@@ -127,6 +136,7 @@ public class MainActivity extends Activity {
             b.totalUnits = o.optInt("totalUnits", 0); b.favorite = o.optBoolean("favorite", false);
             b.finished = o.optBoolean("finished", false); b.readingMillis = o.optLong("readingMillis", 0);
             b.collection = o.optString("collection", ""); b.tags = o.optString("tags", "");
+            b.sourcePath = o.optString("sourcePath", "");
             return b;
         }
     }
@@ -196,6 +206,9 @@ public class MainActivity extends Activity {
     private String query = "";
     private int sortMode = 0; // 0 reciente, 1 título, 2 autor, 3 progreso
     private boolean gridMode = false;
+    private boolean scanning = false;
+    private boolean scanAfterPermission = false;
+    private String scanStatus = "";
 
     // Lector
     private Book current;
@@ -254,9 +267,18 @@ public class MainActivity extends Activity {
         loadData();
         initTts();
         showLibrary();
+        if (prefs.getBoolean("autoScan", true)) handler.postDelayed(() -> scanLibrary(false), 600);
         Intent in = getIntent();
         if (in != null && Intent.ACTION_VIEW.equals(in.getAction()) && in.getData() != null) {
             importUris(Collections.singletonList(in.getData()), true);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (scanAfterPermission && hasScanAccess()) {
+            scanAfterPermission = false;
+            handler.postDelayed(() -> scanLibrary(true), 400);
         }
     }
 
@@ -281,7 +303,13 @@ public class MainActivity extends Activity {
     // ---------- Datos ----------
     private File booksDir() { File d = new File(getFilesDir(), "books"); if (!d.exists()) d.mkdirs(); return d; }
     private File coversDir() { File d = new File(getFilesDir(), "covers"); if (!d.exists()) d.mkdirs(); return d; }
-    private File bookFile(Book b) { return new File(booksDir(), b.fileName); }
+    private File bookFile(Book b) {
+        if (b.sourcePath != null && !b.sourcePath.isEmpty()) {
+            File src = new File(b.sourcePath);
+            if (src.exists()) return src;
+        }
+        return new File(booksDir(), b.fileName);
+    }
 
     private void loadData() {
         books.clear(); bookmarks.clear(); highlights.clear();
@@ -393,8 +421,11 @@ public class MainActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(tv("📚 Tu Libro Flow", 26, t.text, true));
-        titles.addView(tv(books.size() + " libro(s) · EPUB · PDF · TXT · CBZ · FB2 · HTML", 13, t.muted, false));
+        titles.addView(tv("📚 Tu Libro Flow", 27, t.text, true));
+        int favCount = 0, readingCount = 0;
+        for (Book bk : books) { if (bk.favorite) favCount++; if (bk.lastRead > 0 && !bk.finished) readingCount++; }
+        titles.addView(tv(books.size() + " libros · " + readingCount + " en lectura · ★ " + favCount
+                + (prefs.getBoolean("autoScan", true) ? " · escaneo automático" : ""), 13, t.muted, false));
         head.addView(titles, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) titles.getLayoutParams()).weight = 1;
         Button menu = btn("⋮", t.surface, t.text);
@@ -417,6 +448,34 @@ public class MainActivity extends Activity {
             card.setOnClickListener(v -> openBook(cb));
             LinearLayout.LayoutParams cp = lpMatch(); cp.topMargin = dp(12);
             root.addView(card, cp);
+        }
+
+        if (scanning || !scanStatus.isEmpty() || (prefs.getBoolean("autoScan", true) && !hasScanAccess()
+                && prefs.getString("scanTreeUri", "").isEmpty())) {
+            LinearLayout scanCard = new LinearLayout(this);
+            scanCard.setOrientation(LinearLayout.VERTICAL);
+            scanCard.setBackground(rounded(t.surface, 16));
+            scanCard.setPadding(dp(14), dp(11), dp(14), dp(11));
+            scanCard.addView(tv(scanning ? "🔎 Escaneando tu teléfono en busca de libros…"
+                    : !scanStatus.isEmpty() ? scanStatus
+                    : "🔎 Escaneo automático listo: activa el acceso a archivos o elige una carpeta de libros una sola vez.", 14, t.text, true));
+            if (!scanning && !hasScanAccess() && prefs.getString("scanTreeUri", "").isEmpty()) {
+                LinearLayout scanBtns = new LinearLayout(this);
+                scanBtns.setOrientation(LinearLayout.HORIZONTAL);
+                Button allow = btn("Activar acceso", t.accent, t.onAccent);
+                allow.setOnClickListener(v -> requestScanAccess());
+                scanBtns.addView(allow, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
+                ((LinearLayout.LayoutParams) allow.getLayoutParams()).weight = 1;
+                Button folder = btn("Elegir carpeta", t.bg, t.text);
+                folder.setOnClickListener(v -> pickScanFolder());
+                LinearLayout.LayoutParams fbp = lp(0, LinearLayout.LayoutParams.WRAP_CONTENT);
+                fbp.weight = 1; fbp.leftMargin = dp(8);
+                scanBtns.addView(folder, fbp);
+                LinearLayout.LayoutParams sbp = lpMatch(); sbp.topMargin = dp(8);
+                scanCard.addView(scanBtns, sbp);
+            }
+            LinearLayout.LayoutParams scp = lpMatch(); scp.topMargin = dp(12);
+            root.addView(scanCard, scp);
         }
 
         EditText search = new EditText(this);
@@ -452,14 +511,22 @@ public class MainActivity extends Activity {
         imp.setOnClickListener(v -> pickBooks());
         actions.addView(imp, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) imp.getLayoutParams()).weight = 1;
-        Button viewBtn = btn(gridMode ? "☰ Lista" : "▦ Cuadrícula", t.surface, t.text);
+        Button scanBtn = btn(scanning ? "🔎 Escaneando…" : "🔎 Escanear", t.surface, t.text);
+        scanBtn.setOnClickListener(v -> scanLibrary(true));
+        LinearLayout.LayoutParams sb2 = lpWrap(); sb2.leftMargin = dp(8);
+        actions.addView(scanBtn, sb2);
+        Button viewBtn = btn(styleName(prefs.getInt("libraryStyle", 0)), t.surface, t.text);
         viewBtn.setOnClickListener(v -> {
-            gridMode = !gridMode;
-            prefs.edit().putBoolean("grid", gridMode).apply();
+            int next = (prefs.getInt("libraryStyle", 0) + 1) % 4;
+            prefs.edit().putInt("libraryStyle", next).putBoolean("grid", next == 1).apply();
             showLibrary();
         });
         LinearLayout.LayoutParams vp = lpWrap(); vp.leftMargin = dp(8);
         actions.addView(viewBtn, vp);
+        Button optBtn = btn("⚙ Opciones", t.surface, t.text);
+        optBtn.setOnClickListener(v -> libraryOptions());
+        LinearLayout.LayoutParams op = lpWrap(); op.leftMargin = dp(8);
+        actions.addView(optBtn, op);
         LinearLayout.LayoutParams ap = lpMatch(); ap.topMargin = dp(10);
         root.addView(actions, ap);
 
@@ -516,7 +583,7 @@ public class MainActivity extends Activity {
         List<Book> vis = visibleBooks();
         if (vis.isEmpty()) {
             TextView empty = tv(books.isEmpty()
-                    ? "Tu biblioteca está vacía.\n\nToca «＋ Importar libros» y elige archivos EPUB, PDF, TXT o CBZ de tu teléfono. Quedan guardados dentro de la app para leer sin conexión."
+                    ? "Tu biblioteca está vacía.\n\nToca «🔎 Escanear» para buscar EPUB, PDF, TXT y CBZ en tu teléfono, o «＋ Importar libros» para elegirlos manualmente."
                     : "Ningún libro coincide con el filtro o la búsqueda.", 16, t.muted, false);
             empty.setGravity(Gravity.CENTER);
             empty.setPadding(dp(20), dp(40), dp(20), dp(20));
@@ -528,11 +595,30 @@ public class MainActivity extends Activity {
             }
             return;
         }
-        if (gridMode) {
+        int style = prefs.getInt("libraryStyle", 0);
+        if (style == 0 && query.trim().isEmpty() && filter.equals("Todos")) {
+            addShelf(list, t, "▶ Seguir leyendo", shelfBooks(0));
+            addShelf(list, t, "★ Favoritos", shelfBooks(1));
+            addShelf(list, t, "🆕 Recientes", shelfBooks(2));
+            java.util.LinkedHashSet<String> cols = new java.util.LinkedHashSet<>();
+            for (Book b : books) if (!b.collection.isEmpty()) cols.add(b.collection);
+            for (String c : cols) {
+                List<Book> inCol = new ArrayList<>();
+                for (Book b : vis) if (b.collection.equals(c)) inCol.add(b);
+                addShelf(list, t, "📁 " + c, inCol);
+            }
+            list.addView(tv("📚 Todos tus libros", 19, t.text, true));
             GridLayout grid = new GridLayout(this);
-            grid.setColumnCount(3);
+            grid.setColumnCount(Math.max(2, Math.min(4, prefs.getInt("gridCols", 3))));
             for (Book b : vis) grid.addView(bookGridCell(b, t));
             list.addView(grid, lpMatch());
+        } else if (style == 1) {
+            GridLayout grid = new GridLayout(this);
+            grid.setColumnCount(Math.max(2, Math.min(4, prefs.getInt("gridCols", 3))));
+            for (Book b : vis) grid.addView(bookGridCell(b, t));
+            list.addView(grid, lpMatch());
+        } else if (style == 3) {
+            for (Book b : vis) list.addView(bookCompactRow(b, t));
         } else {
             for (Book b : vis) list.addView(bookRow(b, t));
         }
@@ -556,13 +642,18 @@ public class MainActivity extends Activity {
         } else {
             int[] palette = {0xFFEA580C, 0xFF7C3AED, 0xFF0E7490, 0xFFB91C1C, 0xFF15803D, 0xFFB45309};
             int color = palette[Math.abs(b.title.hashCode()) % palette.length];
-            TextView ph = tv(b.title.isEmpty() ? "📖" : b.title.substring(0, 1).toUpperCase(Locale.ROOT),
-                    34, Color.WHITE, true);
+            TextView ph = tv((b.title.isEmpty() ? "📖" : b.title.substring(0, 1).toUpperCase(Locale.ROOT))
+                    + "\n" + (b.author.isEmpty() ? b.format : b.author), 30, Color.WHITE, true);
             ph.setGravity(Gravity.CENTER);
-            ph.setBackground(rounded(color, 10));
+            ph.setPadding(dp(6), dp(6), dp(6), dp(6));
+            GradientDrawable grad = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{color, 0xFF1F2937});
+            grad.setCornerRadius(dp(10));
+            ph.setBackground(grad);
             frame.addView(ph, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
+        if (!prefs.getBoolean("showFormat", true)) return frame;
         TextView badge = tv(b.format, 10, Color.WHITE, true);
         badge.setBackground(rounded(0xCC000000, 6));
         badge.setPadding(dp(5), dp(2), dp(5), dp(2));
@@ -586,13 +677,14 @@ public class MainActivity extends Activity {
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 17, t.text, true);
         title.setMaxLines(2);
         info.addView(title);
-        if (!b.author.isEmpty()) info.addView(tv(b.author, 14, t.muted, false));
+        if (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty()) info.addView(tv(b.author, 14, t.muted, false));
         String meta = b.format + " · " + humanSize(b.size)
                 + (b.totalUnits > 0 ? " · " + b.totalUnits + (isPageFormat(b) ? " páginas" : " capítulos") : "");
         info.addView(tv(meta, 13, t.muted, false));
         if (!b.collection.isEmpty() || !b.tags.isEmpty())
             info.addView(tv((b.collection.isEmpty() ? "" : "📁 " + b.collection + "  ") + (b.tags.isEmpty() ? "" : "🏷 " + b.tags), 12, t.muted, false));
-        info.addView(tv(b.finished ? "✓ Terminado" : Math.round(b.progress * 100) + "% leído", 13, t.accent, true));
+        if (prefs.getBoolean("showProgress", true))
+            info.addView(tv(b.finished ? "✓ Terminado" : Math.round(b.progress * 100) + "% leído", 13, t.accent, true));
         // Barra de progreso
         FrameLayout bar = new FrameLayout(this);
         bar.setBackground(rounded(t.bg, 4));
@@ -620,19 +712,114 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(6), dp(6), dp(6), dp(12));
-        int w = (getResources().getDisplayMetrics().widthPixels - dp(32)) / 3 - dp(12);
+        int cols = Math.max(2, Math.min(4, prefs.getInt("gridCols", 3)));
+        int w = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols - dp(12);
         cell.addView(coverView(b, t, w / Math.max(1, dp(1)), (int) (w * 1.42f) / Math.max(1, dp(1))));
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 13, t.text, true);
         title.setMaxLines(2); title.setGravity(Gravity.CENTER);
         cell.addView(title);
-        cell.addView(tv(Math.round(b.progress * 100) + "%", 12, t.accent, true));
+        if (prefs.getBoolean("showProgress", true)) cell.addView(tv(Math.round(b.progress * 100) + "%", 12, t.accent, true));
         cell.setOnClickListener(v -> openBook(b));
         cell.setOnLongClickListener(v -> { bookMenu(b); return true; });
         GridLayout.LayoutParams gp = new GridLayout.LayoutParams();
-        gp.width = (getResources().getDisplayMetrics().widthPixels - dp(32)) / 3;
+        gp.width = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols;
         gp.height = GridLayout.LayoutParams.WRAP_CONTENT;
         cell.setLayoutParams(gp);
         return cell;
+    }
+
+
+    private String styleName(int style) {
+        switch (style) {
+            case 1: return "▦ Cuadrícula";
+            case 2: return "☰ Lista";
+            case 3: return "☰ Compacta";
+            default: return "🪵 Estantería";
+        }
+    }
+
+    private List<Book> shelfBooks(int kind) {
+        List<Book> out = new ArrayList<>();
+        for (Book b : books) {
+            if (kind == 0 && b.lastRead > 0 && !b.finished) out.add(b);
+            else if (kind == 1 && b.favorite) out.add(b);
+            else if (kind == 2) out.add(b);
+        }
+        out.sort((a, b) -> Long.compare(kind == 2 ? b.added : Math.max(b.lastRead, b.added),
+                kind == 2 ? a.added : Math.max(a.lastRead, a.added)));
+        if (out.size() > 12) return new ArrayList<>(out.subList(0, 12));
+        return out;
+    }
+
+    private void addShelf(LinearLayout list, Theme t, String title, List<Book> shelf) {
+        if (shelf.isEmpty()) return;
+        TextView head = tv(title, 19, t.text, true);
+        LinearLayout.LayoutParams hp = lpMatch(); hp.topMargin = dp(8); hp.bottomMargin = dp(8);
+        list.addView(head, hp);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(dp(2), dp(2), dp(2), dp(4));
+        int coverW = prefs.getInt("coverSize", 1) == 0 ? 78 : prefs.getInt("coverSize", 1) == 2 ? 116 : 96;
+        for (Book b : shelf) {
+            LinearLayout cell = new LinearLayout(this);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER_HORIZONTAL);
+            cell.setBackground(rounded(t.surface, 14));
+            cell.setPadding(dp(8), dp(8), dp(8), dp(8));
+            cell.addView(coverView(b, t, coverW, (int) (coverW * 1.42f)));
+            TextView tt = tv(b.title, 13, t.text, true);
+            tt.setMaxLines(2); tt.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams tp = lp(dp(coverW + 8), LinearLayout.LayoutParams.WRAP_CONTENT);
+            tp.topMargin = dp(6);
+            cell.addView(tt, tp);
+            if (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty()) {
+                TextView au = tv(b.author, 11, t.muted, false);
+                au.setMaxLines(1); au.setGravity(Gravity.CENTER);
+                cell.addView(au, lp(dp(coverW + 8), LinearLayout.LayoutParams.WRAP_CONTENT));
+            }
+            if (prefs.getBoolean("showProgress", true))
+                cell.addView(tv(b.finished ? "✓ Terminado" : Math.round(b.progress * 100) + "%", 12, t.accent, true));
+            cell.setOnClickListener(v -> openBook(b));
+            cell.setOnLongClickListener(v -> { bookMenu(b); return true; });
+            LinearLayout.LayoutParams cp = lpWrap(); cp.rightMargin = dp(10);
+            row.addView(cell, cp);
+        }
+        hs.addView(row);
+        list.addView(hs, lpMatch());
+        View shelfBar = new View(this);
+        GradientDrawable wood = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{t.accent, 0xFF7C4A21, t.accent});
+        wood.setCornerRadius(dp(4));
+        shelfBar.setBackground(wood);
+        LinearLayout.LayoutParams bp = lpMatch(); bp.height = dp(7); bp.bottomMargin = dp(16);
+        list.addView(shelfBar, bp);
+    }
+
+    private View bookCompactRow(Book b, Theme t) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(rounded(t.surface, 12));
+        row.setPadding(dp(8), dp(7), dp(10), dp(7));
+        row.addView(coverView(b, t, 38, 54));
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(dp(10), 0, 0, 0);
+        TextView title = tv((b.favorite ? "★ " : "") + b.title, 15, t.text, true);
+        title.setMaxLines(1);
+        info.addView(title);
+        String meta = (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty() ? b.author + " · " : "")
+                + b.format + (prefs.getBoolean("showProgress", true) ? " · " + Math.round(b.progress * 100) + "%" : "");
+        info.addView(tv(meta, 12, t.muted, false));
+        row.addView(info, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
+        ((LinearLayout.LayoutParams) info.getLayoutParams()).weight = 1;
+        row.setOnClickListener(v -> openBook(b));
+        row.setOnLongClickListener(v -> { bookMenu(b); return true; });
+        LinearLayout.LayoutParams rp = lpMatch(); rp.bottomMargin = dp(7);
+        row.setLayoutParams(rp);
+        return row;
     }
 
     private boolean isPageFormat(Book b) { return b.format.equals("PDF") || b.format.equals("CBZ"); }
@@ -688,7 +875,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Eliminar libro")
                 .setMessage("¿Eliminar «" + b.title + "» de la biblioteca? Se borra la copia guardada en la app y sus marcadores. El archivo original de tu teléfono no se toca.")
                 .setPositiveButton("Eliminar", (d, i) -> {
-                    bookFile(b).delete();
+                    if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
                     if (!b.coverName.isEmpty()) new File(coversDir(), b.coverName).delete();
                     bookmarks.removeIf(m -> m.bookId.equals(b.id));
                     highlights.removeIf(h -> h.bookId.equals(b.id));
@@ -699,8 +886,268 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cancelar", null).show();
     }
 
+    // ---------- Escaneo automático y opciones de biblioteca ----------
+    private boolean hasScanAccess() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestScanAccess() {
+        scanAfterPermission = true;
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                toast("Activa «Permitir acceso a todos los archivos» y vuelve: escanearé tus libros automáticamente");
+            } else {
+                requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_SCAN_PERM);
+            }
+        } catch (Exception e) {
+            try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+            catch (Exception ignored) { toast("No se pudo abrir el ajuste de acceso a archivos"); }
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int req, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(req, perms, results);
+        if (req == REQ_SCAN_PERM && hasScanAccess()) scanLibrary(true);
+        else if (req == REQ_SCAN_PERM) toast("Sin acceso no puedo escanear; puedes elegir una carpeta de libros");
+    }
+
+    private void pickScanFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(i, REQ_TREE);
+    }
+
+    private String formatForName(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".epub")) return "EPUB";
+        if (lower.endsWith(".pdf")) return "PDF";
+        if (lower.endsWith(".cbz")) return "CBZ";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2")
+                || lower.endsWith(".html") || lower.endsWith(".htm")) return "TXT";
+        return null;
+    }
+
+    private boolean alreadyInLibrary(String sourcePath, String title, long size, String format) {
+        for (Book b : books) {
+            if (!sourcePath.isEmpty() && sourcePath.equals(b.sourcePath)) return true;
+            if (b.size == size && b.format.equals(format)
+                    && b.title.equalsIgnoreCase(title)) return true;
+        }
+        return false;
+    }
+
+    private void scanLibrary(boolean manual) {
+        if (scanning) { if (manual) toast("Ya estoy escaneando tus libros…"); return; }
+        scanning = true;
+        scanStatus = "🔎 Escaneando tu teléfono en busca de libros…";
+        if (current == null) showLibrary();
+        new Thread(() -> {
+            int added = 0, found = 0;
+            try {
+                List<File> files = new ArrayList<>();
+                File root = Environment.getExternalStorageDirectory();
+                String[] folders = {"Download", "Downloads", "Documents", "Books", "eBooks", "Ebooks",
+                        "Libros", "Libro", "ReadEra", "MoonReader", "DCIM/Documents"};
+                if (root != null) {
+                    File[] rootFiles = root.listFiles();
+                    if (rootFiles != null) for (File f : rootFiles) if (f.isFile()) files.add(f);
+                    for (String name : folders) collectBookFiles(new File(root, name), 0, files);
+                }
+                for (File f : files) {
+                    String format = formatForName(f.getName());
+                    if (format == null) continue;
+                    long size = f.length();
+                    if (size < 10240 || size > 500L * 1024 * 1024) continue;
+                    if (format.equals("TXT") && size < 20480) continue;
+                    found++;
+                    String title = f.getName().replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "")
+                            .replace('_', ' ').trim();
+                    String path;
+                    try { path = f.getCanonicalPath(); } catch (Exception e) { path = f.getAbsolutePath(); }
+                    if (alreadyInLibrary(path, title, size, format)) continue;
+                    Book b = new Book();
+                    b.format = format; b.title = title; b.size = size;
+                    b.sourcePath = path;
+                    b.fileName = b.id + "." + format.toLowerCase(Locale.ROOT);
+                    b.added = f.lastModified() > 0 ? f.lastModified() : System.currentTimeMillis();
+                    String parent = f.getParentFile() == null ? "" : f.getParentFile().getName();
+                    if (!parent.isEmpty() && !parent.equalsIgnoreCase("Download")
+                            && !parent.equalsIgnoreCase("Downloads") && !parent.equalsIgnoreCase("Documents"))
+                        b.collection = parent;
+                    try { extractMetadata(b); } catch (Exception ignored) { }
+                    books.add(0, b);
+                    added++;
+                    if (added >= 300) break;
+                }
+                String tree = prefs.getString("scanTreeUri", "");
+                if (!tree.isEmpty()) {
+                    int[] treeAdded = scanTree(Uri.parse(tree));
+                    added += treeAdded[0]; found += treeAdded[1];
+                }
+            } catch (Exception ignored) { }
+            final int addedF = added, foundF = found;
+            handler.post(() -> {
+                scanning = false;
+                prefs.edit().putLong("lastScan", System.currentTimeMillis()).apply();
+                scanStatus = addedF > 0
+                        ? "✓ Escaneo listo: " + addedF + " libro(s) nuevo(s) agregados"
+                        : foundF > 0 ? "✓ Escaneo listo: no había libros nuevos"
+                        : hasScanAccess() || !prefs.getString("scanTreeUri", "").isEmpty()
+                            ? "Escaneo listo: no encontré libros en Download, Documents ni carpetas de libros"
+                            : "🔎 Activa el acceso a archivos o elige una carpeta para escanear automáticamente";
+                saveData();
+                if (current == null) showLibrary();
+                if (manual || addedF > 0) toast(scanStatus);
+            });
+        }).start();
+    }
+
+    private void collectBookFiles(File dir, int depth, List<File> out) {
+        if (dir == null || depth > 4 || out.size() > 2500) return;
+        File[] children;
+        try { children = dir.listFiles(); } catch (Exception e) { return; }
+        if (children == null) return;
+        for (File f : children) {
+            String name = f.getName();
+            if (name.startsWith(".")) continue;
+            if (f.isDirectory()) {
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.equals("android") || lower.equals("whatsapp") || lower.equals("cache")
+                        || lower.equals(".thumbnails")) continue;
+                collectBookFiles(f, depth + 1, out);
+            } else if (formatForName(name) != null) out.add(f);
+            if (out.size() > 2500) return;
+        }
+    }
+
+    private int[] scanTree(Uri treeUri) {
+        int added = 0, found = 0;
+        try {
+            String rootId = DocumentsContract.getTreeDocumentId(treeUri);
+            List<String> queue = new ArrayList<>();
+            queue.add(rootId);
+            int guard = 0;
+            while (!queue.isEmpty() && guard++ < 300) {
+                String parentId = queue.remove(0);
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId);
+                try (Cursor c = getContentResolver().query(children,
+                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+                    if (c == null) continue;
+                    while (c.moveToNext()) {
+                        String docId = c.getString(0);
+                        String name = c.getString(1) == null ? "" : c.getString(1);
+                        String mime = c.getString(2) == null ? "" : c.getString(2);
+                        long size = c.isNull(3) ? 0 : c.getLong(3);
+                        if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                            if (!name.startsWith(".")) queue.add(docId);
+                            continue;
+                        }
+                        String format = formatForName(name);
+                        if (format == null || size < 10240) continue;
+                        if (format.equals("TXT") && size < 20480) continue;
+                        found++;
+                        String title = name.replaceAll("(?i)\\.(epub|pdf|txt|md|cbz|fb2|html|htm)$", "")
+                                .replace('_', ' ').trim();
+                        if (alreadyInLibrary("", title, size, format)) continue;
+                        Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        try { importOne(docUri); added++; } catch (Exception ignored) { }
+                        if (added >= 300) return new int[]{added, found};
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        return new int[]{added, found};
+    }
+
+    private void libraryOptions() {
+        Theme t = theme();
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(14), dp(22), dp(14));
+        sv.addView(box);
+        box.addView(tv("Escaneo automático", 17, t.text, true));
+        box.addView(tv("Al abrir, busca libros nuevos en Download, Documents y carpetas de libros, sin duplicar los que ya tienes.", 13, t.muted, false));
+        addOptionCheck(box, t, "Escanear automáticamente al iniciar", "autoScan", true);
+        Button scanNow = btn(scanning ? "🔎 Escaneando…" : "🔎 Escanear ahora", t.accent, t.onAccent);
+        scanNow.setOnClickListener(v -> scanLibrary(true));
+        box.addView(scanNow, optionLp());
+        Button folder = btn("📁 Elegir carpeta de libros para escanear", t.surface, t.text);
+        folder.setOnClickListener(v -> pickScanFolder());
+        box.addView(folder, optionLp());
+        if (!hasScanAccess()) {
+            Button allow = btn("🔓 Activar acceso a archivos", t.surface, t.text);
+            allow.setOnClickListener(v -> requestScanAccess());
+            box.addView(allow, optionLp());
+        }
+        long last = prefs.getLong("lastScan", 0);
+        box.addView(tv(last > 0 ? "Último escaneo: " + new SimpleDateFormat("d MMM HH:mm", new Locale("es", "MX")).format(new Date(last))
+                : "Todavía no se completa un escaneo.", 12, t.muted, false));
+
+        TextView libHead = tv("Biblioteca bonita", 17, t.text, true);
+        LinearLayout.LayoutParams lh = lpMatch(); lh.topMargin = dp(20);
+        box.addView(libHead, lh);
+        Button style = btn("Vista: " + styleName(prefs.getInt("libraryStyle", 0)), t.surface, t.text);
+        style.setOnClickListener(v -> {
+            int next = (prefs.getInt("libraryStyle", 0) + 1) % 4;
+            prefs.edit().putInt("libraryStyle", next).apply();
+            style.setText("Vista: " + styleName(next));
+        });
+        box.addView(style, optionLp());
+        Button cols = btn("Columnas en cuadrícula: " + prefs.getInt("gridCols", 3), t.surface, t.text);
+        cols.setOnClickListener(v -> {
+            int next = prefs.getInt("gridCols", 3) >= 4 ? 2 : prefs.getInt("gridCols", 3) + 1;
+            prefs.edit().putInt("gridCols", next).apply();
+            cols.setText("Columnas en cuadrícula: " + next);
+        });
+        box.addView(cols, optionLp());
+        String[] coverNames = {"Pequeñas", "Normales", "Grandes"};
+        Button cover = btn("Portadas en estantería: " + coverNames[prefs.getInt("coverSize", 1)], t.surface, t.text);
+        cover.setOnClickListener(v -> {
+            int next = (prefs.getInt("coverSize", 1) + 1) % 3;
+            prefs.edit().putInt("coverSize", next).apply();
+            cover.setText("Portadas en estantería: " + coverNames[next]);
+        });
+        box.addView(cover, optionLp());
+        addOptionCheck(box, t, "Mostrar autor", "showAuthor", true);
+        addOptionCheck(box, t, "Mostrar progreso", "showProgress", true);
+        addOptionCheck(box, t, "Mostrar formato en portada", "showFormat", true);
+        Button sort = btn("↕ Ordenar biblioteca", t.surface, t.text);
+        sort.setOnClickListener(v -> pickSort());
+        box.addView(sort, optionLp());
+        Button themeBtn = btn("🎨 Tema: " + theme().name, t.surface, t.text);
+        themeBtn.setOnClickListener(v -> pickTheme(() -> { }));
+        box.addView(themeBtn, optionLp());
+        Button custom = btn("🎨 Tema personalizado", t.surface, t.text);
+        custom.setOnClickListener(v -> customThemeDialog());
+        box.addView(custom, optionLp());
+
+        new AlertDialog.Builder(this).setTitle("⚙ Biblioteca y escaneo").setView(sv)
+                .setPositiveButton("Listo", (d, i) -> showLibrary()).show();
+    }
+
+    private LinearLayout.LayoutParams optionLp() {
+        LinearLayout.LayoutParams p = lpMatch(); p.topMargin = dp(10); return p;
+    }
+    private void addOptionCheck(LinearLayout box, Theme t, String label, String key, boolean def) {
+        CheckBox c = new CheckBox(this);
+        c.setText(label); c.setTextColor(t.text);
+        c.setChecked(prefs.getBoolean(key, def));
+        c.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        box.addView(c, lpMatch());
+    }
+
     private void libraryMenu(View anchor) {
         PopupMenu pm = new PopupMenu(this, anchor);
+        pm.getMenu().add("🔎 Escanear libros ahora");
+        pm.getMenu().add("⚙ Biblioteca y escaneo");
         pm.getMenu().add("🎨 Tema: " + theme().name);
         pm.getMenu().add("↕ Ordenar biblioteca");
         pm.getMenu().add("📊 Estadísticas");
@@ -714,7 +1161,10 @@ public class MainActivity extends Activity {
         pm.getMenu().add("ℹ Acerca de");
         pm.setOnMenuItemClickListener(item -> {
             String s = item.getTitle().toString();
-            if (s.startsWith("🎨")) pickTheme(() -> showLibrary());
+            if (s.startsWith("🔎")) scanLibrary(true);
+            else if (s.startsWith("⚙")) libraryOptions();
+            else if (s.equals("🎨 Tema personalizado")) customThemeDialog();
+            else if (s.startsWith("🎨")) pickTheme(() -> showLibrary());
             else if (s.startsWith("↕")) pickSort();
             else if (s.startsWith("📊")) showStats();
             else if (s.startsWith("🔖")) allBookmarks();
@@ -723,7 +1173,6 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🗜")) exportFullZip();
             else if (s.startsWith("📦")) importFullZipPick();
             else if (s.startsWith("🖍")) allHighlights();
-            else if (s.startsWith("🎨 Tema personalizado")) customThemeDialog();
             else about();
             return true;
         });
@@ -772,7 +1221,7 @@ public class MainActivity extends Activity {
     }
 
     private void about() {
-        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.1.0")
+        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.2.0")
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
                         + "Lee EPUB, PDF, TXT y CBZ sin conexión, con biblioteca, portadas, temas, "
                         + "marcadores, búsqueda dentro del libro y lectura en voz alta.\n\n"
@@ -812,6 +1261,14 @@ public class MainActivity extends Activity {
             writeFullZip(data.getData());
         } else if (req == REQ_ZIP_IMPORT && data.getData() != null) {
             readFullZip(data.getData());
+        } else if (req == REQ_TREE && data.getData() != null) {
+            Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) { }
+            prefs.edit().putString("scanTreeUri", tree.toString()).putBoolean("autoScan", true).apply();
+            toast("✓ Carpeta guardada: la escanearé al iniciar");
+            scanLibrary(true);
         }
     }
 
@@ -2333,8 +2790,13 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
                         File f = new File(getFilesDir(), name);
                         if (f.exists()) addToZip(z, f, name);
                     }
+                    java.util.HashSet<String> zipped = new java.util.HashSet<>();
+                    for (Book b : books) {
+                        File f = bookFile(b);
+                        if (f.exists() && zipped.add(b.fileName)) addToZip(z, f, "books/" + b.fileName);
+                    }
                     File[] bf = booksDir().listFiles();
-                    if (bf != null) for (File f : bf) if (f.isFile()) addToZip(z, f, "books/" + f.getName());
+                    if (bf != null) for (File f : bf) if (f.isFile() && zipped.add(f.getName())) addToZip(z, f, "books/" + f.getName());
                     File[] cf = coversDir().listFiles();
                     if (cf != null) for (File f : cf) if (f.isFile()) addToZip(z, f, "covers/" + f.getName());
                 }
