@@ -31,6 +31,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -394,6 +395,36 @@ public class MainActivity extends Activity {
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
 
+    /**
+     * Con targetSdk 35 Android dibuja de borde a borde: sin esto la barra
+     * superior queda bajo la barra de estado/cámara y las opciones del
+     * lector quedan tapadas por la barra de navegación/gestos.
+     * Suma los insets del sistema al padding base de la raíz; en pantalla
+     * completa los insets bajan a cero y se aprovecha toda la pantalla.
+     */
+    private void applySystemInsets(View root) {
+        final int baseL = root.getPaddingLeft();
+        final int baseT = root.getPaddingTop();
+        final int baseR = root.getPaddingRight();
+        final int baseB = root.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int l, t, r, b;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                l = bars.left; t = bars.top; r = bars.right; b = bars.bottom;
+            } else {
+                l = insets.getSystemWindowInsetLeft();
+                t = insets.getSystemWindowInsetTop();
+                r = insets.getSystemWindowInsetRight();
+                b = insets.getSystemWindowInsetBottom();
+            }
+            v.setPadding(baseL + l, baseT + t, baseR + r, baseB + b);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
     private void applyWindow(Theme t) {
         getWindow().setStatusBarColor(t.accent);
         getWindow().setNavigationBarColor(t.bg);
@@ -547,6 +578,7 @@ public class MainActivity extends Activity {
             public void afterTextChanged(Editable s) { }
         });
         fillBookList(list, t);
+        applySystemInsets(root);
         setContentView(root);
     }
 
@@ -1951,6 +1983,7 @@ else if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".fb2
         bottom.addView(tools, lpMatch());
         root.addView(bottom, lpMatch());
 
+        applySystemInsets(root);
         setContentView(root);
         renderUnit(current.unitRatio);
     }

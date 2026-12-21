@@ -4,7 +4,7 @@ Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)
 
 Código original desde cero (Java, sin librerías externas). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
-## Funciones v1.2.0
+## Funciones v1.2.1
 
 - **Formatos:** EPUB, PDF, TXT y CBZ, sin conexión. Los libros importados se guardan dentro de la app.
 - **Biblioteca:** portadas (EPUB/CBZ/PDF), búsqueda por título/autor, filtros (favoritos, formato, terminados), orden, vista lista/cuadrícula, «Continuar leyendo», progreso por libro y menú largo (favorito, terminado, reiniciar, información, eliminar).
