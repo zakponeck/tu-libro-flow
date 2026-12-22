@@ -16,7 +16,7 @@ PLATFORM="$ANDROID_HOME/platforms/android-35/android.jar"
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$PLATFORM" -A app/src/main/assets \
   --manifest app/src/main/AndroidManifest.xml "$WORK/res.zip" \
   --java "$WORK/gen" --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 8 --version-name 1.4.2
+  --version-code 9 --version-name 1.4.3
 
 find app/src/main/java "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
 javac -encoding UTF-8 -source 17 -target 17 -cp "$PLATFORM:app/libs/junrar-8.1.2.jar:app/libs/slf4j-api-2.0.17.jar" -d "$WORK/classes" @"$WORK/sources.txt"
@@ -31,6 +31,6 @@ zip -q unaligned.apk classes.dex
   --ks-pass "pass:$TLF_KEYSTORE_PASSWORD" \
   --ks-key-alias "${TLF_KEY_ALIAS:-tulibroflow}" \
   --key-pass "pass:$TLF_KEY_PASSWORD" \
-  --out "$ROOT/Tu-Libro-Flow-v1.4.2.apk" aligned.apk
-"$BT/apksigner" verify --print-certs "$ROOT/Tu-Libro-Flow-v1.4.2.apk" | grep -E "DN:|SHA-256"
-ls -l "$ROOT/Tu-Libro-Flow-v1.4.2.apk"
+  --out "$ROOT/Tu-Libro-Flow-v1.4.3.apk" aligned.apk
+"$BT/apksigner" verify --print-certs "$ROOT/Tu-Libro-Flow-v1.4.3.apk" | grep -E "DN:|SHA-256"
+ls -l "$ROOT/Tu-Libro-Flow-v1.4.3.apk"

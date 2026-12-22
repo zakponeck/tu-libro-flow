@@ -453,6 +453,7 @@ public class MainActivity extends Activity {
         saveData();
     }
 
+    private Runnable pendingConfigRefresh;
     @Override public void onConfigurationChanged(Configuration newConfig) {
         // Plegables y rotación: conserva la posición por proporción, no por píxeles.
         double ratio = current != null ? current.unitRatio : 0;
@@ -460,12 +461,49 @@ public class MainActivity extends Activity {
             saveReaderPosition();
             ratio = current.unitRatio;
         }
+        // Biblioteca: recuerda cuánto se había bajado para no volver arriba al girar.
+        double libraryRatio = 0;
+        View content = findViewById(android.R.id.content);
+        if (current == null && content instanceof android.view.ViewGroup) {
+            ScrollView sv = findScroll((android.view.ViewGroup) content);
+            if (sv != null && sv.getChildCount() > 0) {
+                int max = sv.getChildAt(0).getHeight() - sv.getHeight();
+                if (max > 0) libraryRatio = Math.max(0, Math.min(1, (double) sv.getScrollY() / max));
+            }
+        }
         super.onConfigurationChanged(newConfig);
         final double ratioF = ratio;
-        handler.postDelayed(() -> {
+        final double libraryRatioF = libraryRatio;
+        // Girar/desplegar dispara varios cambios seguidos: un solo redibujo.
+        if (pendingConfigRefresh != null) handler.removeCallbacks(pendingConfigRefresh);
+        pendingConfigRefresh = () -> {
             if (current != null) { showReader(); if (!isPageFormat(current)) renderUnit(ratioF); }
-            else showLibrary();
-        }, 80);
+            else {
+                showLibrary();
+                if (libraryRatioF > 0) handler.postDelayed(() -> {
+                    View c = findViewById(android.R.id.content);
+                    if (c instanceof android.view.ViewGroup) {
+                        ScrollView sv = findScroll((android.view.ViewGroup) c);
+                        if (sv != null && sv.getChildCount() > 0) {
+                            int max = sv.getChildAt(0).getHeight() - sv.getHeight();
+                            if (max > 0) sv.scrollTo(0, (int) Math.round(max * libraryRatioF));
+                        }
+                    }
+                }, 60);
+            }
+        };
+        handler.postDelayed(pendingConfigRefresh, 90);
+    }
+    private ScrollView findScroll(android.view.ViewGroup group) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child instanceof ScrollView && !(child instanceof HorizontalScrollView)) return (ScrollView) child;
+            if (child instanceof android.view.ViewGroup) {
+                ScrollView found = findScroll((android.view.ViewGroup) child);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     @Override protected void onDestroy() {
@@ -623,6 +661,8 @@ public class MainActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(s); t.setTextSize(sp); t.setTextColor(color);
         t.setLineSpacing(dp(2), 1.12f);
+        t.setIncludeFontPadding(false);
+        if (Build.VERSION.SDK_INT >= 23) t.setBreakStrategy(android.text.Layout.BREAK_STRATEGY_BALANCED);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
@@ -637,6 +677,9 @@ public class MainActivity extends Activity {
         b.setMaxLines(2);
         b.setEllipsize(TextUtils.TruncateAt.END);
         b.setGravity(Gravity.CENTER);
+        b.setIncludeFontPadding(false);
+        b.setFocusable(true);
+        if (eink()) b.setStateListAnimator(null); // E-Ink: sin animación de elevación
         b.setLineSpacing(dp(1), 1.08f);
         b.setTextSize(15);
         if (!eink()) {
@@ -662,6 +705,7 @@ public class MainActivity extends Activity {
         e.setTextSize(16);
         e.setLineSpacing(dp(2), 1.12f);
         e.setMinHeight(dp(52));
+        e.setIncludeFontPadding(false);
         e.setPadding(dp(14), dp(12), dp(14), dp(12));
         e.setBackground(rounded(t.surface, 12));
         return e;
@@ -673,12 +717,16 @@ public class MainActivity extends Activity {
         c.setTextSize(15);
         c.setLineSpacing(dp(2), 1.12f);
         c.setMinHeight(dp(48));
+        c.setMinWidth(dp(48));
+        c.setIncludeFontPadding(false);
         c.setPadding(dp(8), dp(8), dp(8), dp(8));
         return c;
     }
     private SeekBar seek() {
         SeekBar s = new SeekBar(this);
         s.setMinHeight(dp(48));
+        s.setMinWidth(dp(48));
+        if (eink()) { s.setProgressTintList(ColorStateList.valueOf(Color.BLACK)); s.setThumbTintList(ColorStateList.valueOf(Color.BLACK)); }
         s.setPadding(dp(16), dp(12), dp(16), dp(12));
         return s;
     }
@@ -716,7 +764,8 @@ public class MainActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                l = bars.left; t = bars.top; r = bars.right; b = bars.bottom;
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                l = bars.left; t = bars.top; r = bars.right; b = Math.max(bars.bottom, ime.bottom);
             } else {
                 l = insets.getSystemWindowInsetLeft();
                 t = insets.getSystemWindowInsetTop();
@@ -734,8 +783,14 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(t.bg);
         int flags = getWindow().getDecorView().getSystemUiVisibility();
         boolean lightBg = (0.299 * Color.red(t.bg) + 0.587 * Color.green(t.bg) + 0.114 * Color.blue(t.bg)) > 170;
-        if (lightBg || eink()) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        boolean lightAccent = (0.299 * Color.red(t.accent) + 0.587 * Color.green(t.accent) + 0.114 * Color.blue(t.accent)) > 170;
+        if (eink() || lightAccent) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (lightBg || eink()) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().setNavigationBarDividerColor(eink() ? Color.BLACK : Color.TRANSPARENT);
         getWindow().getDecorView().setSystemUiVisibility(flags);
         if (current != null && prefs.getBoolean("keepScreen", false))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -761,7 +816,9 @@ public class MainActivity extends Activity {
         head.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(tv("📚 Tu Libro Flow", 27, t.text, true));
+        TextView appTitle = tv("📚 Tu Libro Flow", 27, t.text, true);
+        appTitle.setMaxLines(2); appTitle.setEllipsize(TextUtils.TruncateAt.END);
+        titles.addView(appTitle);
         int favCount = 0, readingCount = 0;
         int visibleCount = 0;
         for (Book bk : books) {
@@ -770,12 +827,15 @@ public class MainActivity extends Activity {
             if (bk.favorite) favCount++;
             if (bk.lastRead > 0 && !bk.finished) readingCount++;
         }
-        titles.addView(tv(visibleCount + " libros · " + readingCount + " en lectura · ★ " + favCount
-                + (prefs.getBoolean("autoScan", true) ? " · escaneo automático" : ""), 13, t.muted, false));
+        TextView subtitle = tv(visibleCount + " libros · " + readingCount + " en lectura · ★ " + favCount
+                + (prefs.getBoolean("autoScan", true) ? " · escaneo automático" : ""), 13, t.muted, false);
+        subtitle.setMaxLines(2); subtitle.setEllipsize(TextUtils.TruncateAt.END);
+        titles.addView(subtitle);
         head.addView(titles, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) titles.getLayoutParams()).weight = 1;
         Button menu = btn("⋮", t.surface, t.text);
         menu.setContentDescription("Menú de la biblioteca: escanear, opciones, temas, estadísticas y respaldos");
+        menu.setMinWidth(dp(52)); menu.setMinHeight(dp(52));
         menu.setOnClickListener(v -> libraryMenu(v));
         head.addView(menu, lpWrap());
         root.addView(head, lpMatch());
@@ -790,7 +850,9 @@ public class MainActivity extends Activity {
             card.setBackground(rounded(t.accent, 16));
             card.setPadding(dp(16), dp(12), dp(16), dp(12));
             card.addView(tv("▶ Continuar leyendo", 13, t.onAccent, true));
-            card.addView(tv(cb.title, 18, t.onAccent, true));
+            TextView contTitle = tv(cb.title, 18, t.onAccent, true);
+            contTitle.setMaxLines(2); contTitle.setEllipsize(TextUtils.TruncateAt.END);
+            card.addView(contTitle);
             card.addView(tv(cb.format + " · " + Math.round(cb.progress * 100) + "% leído", 13, t.onAccent, false));
             card.setContentDescription("Continuar leyendo " + cb.title + ", "
                     + Math.round(cb.progress * 100) + " por ciento leído");
@@ -834,6 +896,8 @@ public class MainActivity extends Activity {
         search.setBackground(rounded(t.surface, 12));
         search.setPadding(dp(14), dp(10), dp(14), dp(10));
         search.setSingleLine(true);
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        search.setContentDescription("Buscar en la biblioteca por título, autor, colección, etiqueta o serie");
         LinearLayout.LayoutParams sp = lpMatch(); sp.topMargin = dp(12);
         root.addView(search, sp);
 
@@ -852,6 +916,8 @@ public class MainActivity extends Activity {
         for (String f : filters) {
             boolean sel = filter.equals(f);
             Button c = btn(f, sel ? t.accent : t.surface, sel ? t.onAccent : t.text);
+            c.setSelected(sel);
+            c.setContentDescription("Filtro " + f + (sel ? ", seleccionado" : ""));
             c.setOnClickListener(v -> {
                 if (f.equals("🔒 Privados") && !privateUnlocked) {
                     unlockPrivate(() -> { filter = f; showLibrary(); });
@@ -893,6 +959,8 @@ public class MainActivity extends Activity {
         root.addView(actionsScroll, ap);
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        if (eink()) scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(12), 0, dp(24));
@@ -1231,7 +1299,7 @@ public class MainActivity extends Activity {
             cell.addView(tt, tp);
             if (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty()) {
                 TextView au = tv(b.author, 11, t.muted, false);
-                au.setMaxLines(1); au.setGravity(Gravity.CENTER);
+                au.setMaxLines(2); au.setEllipsize(TextUtils.TruncateAt.END); au.setGravity(Gravity.CENTER);
                 cell.addView(au, lp(dp(coverW + 8), LinearLayout.LayoutParams.WRAP_CONTENT));
             }
             if (prefs.getBoolean("showProgress", true))
@@ -2817,6 +2885,7 @@ public class MainActivity extends Activity {
         Button back = btn("←", t.surface, t.text);
         back.setContentDescription("Volver a la biblioteca");
         back.setOnClickListener(v -> exitReader());
+        back.setMinWidth(dp(52)); back.setMinHeight(dp(52));
         top.addView(back, lpWrap());
         readerTitle = tv(current.title, 15, t.text, true);
         readerTitle.setMaxLines(2);
@@ -2832,10 +2901,12 @@ public class MainActivity extends Activity {
             fav.setContentDescription(current.favorite ? "Quitar de favoritos" : "Agregar a favoritos");
             saveData();
         });
+        fav.setMinWidth(dp(52)); fav.setMinHeight(dp(52));
         top.addView(fav, lpWrap());
         Button more = btn("⋮", t.surface, t.text);
         more.setContentDescription("Más opciones del lector");
         more.setOnClickListener(v -> readerMenu(v));
+        more.setMinWidth(dp(52)); more.setMinHeight(dp(52));
         top.addView(more, lpWrap());
         readerTopBar = top;
         top.setVisibility(barsVisible ? View.VISIBLE : View.GONE);
@@ -2850,6 +2921,7 @@ public class MainActivity extends Activity {
             readerScroll = null; readerText = null;
         } else {
             readerScroll = new ScrollView(this);
+            if (eink()) readerScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
             readerText = new TextView(this);
             int margin = rInt("margin", 22);
             readerText.setPadding(dp(margin), dp(18), dp(margin), dp(60));
@@ -2874,6 +2946,7 @@ public class MainActivity extends Activity {
         Button prev = btn("◀", t.surface, t.text);
         prev.setContentDescription(isPageFormat(current) ? "Página anterior" : "Pantalla o capítulo anterior");
         prev.setOnClickListener(v -> stepUnit(rtl && isPageFormat(current) ? 1 : -1));
+        prev.setMinWidth(dp(52)); prev.setMinHeight(dp(52));
         progRow.addView(prev, lpWrap());
         progressSeek = seek();
         progressSeek.setContentDescription(isPageFormat(current)
@@ -2892,14 +2965,17 @@ public class MainActivity extends Activity {
         Button next = btn("▶", t.surface, t.text);
         next.setContentDescription(isPageFormat(current) ? "Página siguiente" : "Pantalla o capítulo siguiente");
         next.setOnClickListener(v -> stepUnit(rtl && isPageFormat(current) ? -1 : 1));
+        next.setMinWidth(dp(52)); next.setMinHeight(dp(52));
         progRow.addView(next, lpWrap());
         bottom.addView(progRow, lpMatch());
 
         progressLabel = tv("", 13, t.muted, false);
         progressLabel.setGravity(Gravity.CENTER);
+        progressLabel.setMaxLines(2); progressLabel.setEllipsize(TextUtils.TruncateAt.END);
         bottom.addView(progressLabel, lpMatch());
         readerStatusLabel = tv("", 12, t.muted, false);
         readerStatusLabel.setGravity(Gravity.CENTER);
+        readerStatusLabel.setMaxLines(2); readerStatusLabel.setEllipsize(TextUtils.TruncateAt.END);
         bottom.addView(readerStatusLabel, lpMatch());
 
         LinearLayout tools = new LinearLayout(this);
@@ -2922,6 +2998,7 @@ public class MainActivity extends Activity {
         for (String[] def : toolDefs) {
             Button tb = btn(def[0], t.surface, t.text);
             tb.setTextSize(17);
+            tb.setMinHeight(dp(52));
             tb.setContentDescription(toolLabels.get(def[1]));
             final String action = def[1];
             tb.setOnClickListener(v -> readerTool(action));
@@ -3113,12 +3190,12 @@ public class MainActivity extends Activity {
             int y = readerScroll.getScrollY();
             int step = (int) (readerScroll.getHeight() * 0.88);
             if (delta > 0 && y < max - dp(10)) {
-                readerScroll.smoothScrollTo(0, Math.min(max, y + step));
+                if (eink()) readerScroll.scrollTo(0, Math.min(max, y + step)); else readerScroll.smoothScrollTo(0, Math.min(max, y + step));
                 scheduleReaderSave();
                 return;
             }
             if (delta < 0 && y > dp(10)) {
-                readerScroll.smoothScrollTo(0, Math.max(0, y - step));
+                if (eink()) readerScroll.scrollTo(0, Math.max(0, y - step)); else readerScroll.smoothScrollTo(0, Math.max(0, y - step));
                 scheduleReaderSave();
                 return;
             }
