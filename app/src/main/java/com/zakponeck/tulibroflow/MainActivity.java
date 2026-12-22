@@ -498,7 +498,7 @@ public class MainActivity extends Activity {
     }
     private String appVersion() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Exception e) { return "1.4.4"; }
+        catch (Exception e) { return "1.4.5"; }
     }
     // String.join es API 26; esto mantiene Android 7 (API 24) sin desugar extra.
     private static String joinParts(List<String> parts, String sep) {
@@ -616,7 +616,10 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        handler.removeCallbacks(readerStatusTick);
+        // Nada pendiente debe dispararse sobre una pantalla ya cerrada:
+        // escaneo, búsqueda, guardado, temporizador TTS ni redibujo.
+        handler.removeCallbacksAndMessages(null);
+        if (currentToast != null) { currentToast.cancel(); currentToast = null; }
         coverExecutor.shutdownNow();
         pageExecutor.shutdownNow();
         stopAutoScroll();
@@ -893,7 +896,13 @@ public class MainActivity extends Activity {
     private LinearLayout.LayoutParams lpWrap() { return lp(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT); }
     private LinearLayout.LayoutParams lpMatch() { return lp(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT); }
 
-    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+    private Toast currentToast;
+    private void toast(String s) {
+        // Un aviso nuevo reemplaza al anterior: sin cola de mensajes viejos.
+        if (currentToast != null) currentToast.cancel();
+        currentToast = Toast.makeText(this, s, Toast.LENGTH_LONG);
+        currentToast.show();
+    }
 
     /**
      * Con targetSdk 35 Android dibuja de borde a borde: sin esto la barra
