@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Banner de Android TV / Google TV (320x180): libro sobre fondo cálido. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#7C2D12"
+        android:pathData="M0,0 L320,0 L320,180 L0,180 Z"/>
+    <path android:fillColor="#EA580C"
+        android:pathData="M0,150 L320,120 L320,180 L0,180 Z"/>
+    <path android:fillColor="#FFF7ED"
+        android:pathData="M160,42 C146,30 126,27 108,30 L108,138 C126,135 146,138 160,150 C174,138 194,135 212,138 L212,30 C194,27 174,30 160,42 Z"/>
+    <path android:fillColor="#EA580C"
+        android:pathData="M160,42 L160,150 C146,138 126,135 108,138 L108,30 C126,27 146,30 160,42 Z"/>
+    <path android:strokeColor="#7C2D12" android:strokeWidth="4"
+        android:pathData="M160,42 L160,150"/>
+    <path android:strokeColor="#FFF7ED" android:strokeWidth="5" android:strokeLineCap="round"
+        android:pathData="M122,58 L146,61 M122,78 L146,81 M122,98 L146,101"/>
+    <path android:strokeColor="#EA580C" android:strokeWidth="5" android:strokeLineCap="round"
+        android:pathData="M174,61 L198,58 M174,81 L198,78 M174,101 L198,98"/>
+</vector>

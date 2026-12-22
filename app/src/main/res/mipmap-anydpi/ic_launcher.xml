@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icono para Android 7 (API 24-25), sin iconos adaptativos:
+     fondo de color + el mismo libro vectorial con margen.
+     En Android 8+ gana mipmap-anydpi-v26/ic_launcher.xml. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/ic_launcher_background" />
+    <item
+        android:drawable="@drawable/ic_launcher_foreground"
+        android:left="14dp"
+        android:top="14dp"
+        android:right="14dp"
+        android:bottom="14dp" />
+</layer-list>

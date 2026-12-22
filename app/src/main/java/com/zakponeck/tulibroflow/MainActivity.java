@@ -2,7 +2,9 @@ package com.zakponeck.tulibroflow;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.UiModeManager;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
@@ -21,6 +23,7 @@ import android.graphics.Paint;
 import android.graphics.Shader;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfRenderer;
@@ -256,13 +259,31 @@ public class MainActivity extends Activity {
     private final List<Highlight> highlights = new CopyOnWriteArrayList<>();
     private boolean openingBook = false;
     private Runnable pendingSearch;
+    // Caché de portadas con techo: en teléfonos con mucha RAM no crece sin
+    // límite y en equipos modestos no se come la memoria del lector.
     private final LruCache<String, Bitmap> coverCache = new LruCache<String, Bitmap>(
-            (int) Math.max(4 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)) {
+            (int) Math.max(4 * 1024 * 1024,
+                    Math.min(24 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 10))) {
+        @Override protected int sizeOf(String key, Bitmap bmp) { return bmp.getByteCount(); }
+    };
+    // Páginas PDF/cómic ya renderizadas: volver atrás/adelante no re-decodifica.
+    private final LruCache<String, Bitmap> pageCache = new LruCache<String, Bitmap>(
+            (int) Math.max(12 * 1024 * 1024,
+                    Math.min(32 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6))) {
         @Override protected int sizeOf(String key, Bitmap bmp) { return bmp.getByteCount(); }
     };
     private Book coverTarget;
-    // Portadas fuera del hilo principal: máximo 4 decodificaciones a la vez.
-    private final ExecutorService coverExecutor = Executors.newFixedThreadPool(4);
+    // Portadas fuera del hilo principal: 2 decodificaciones a la vez bastan
+    // para desplazar fluido y gastan menos batería que 4.
+    private final ExecutorService coverExecutor = Executors.newFixedThreadPool(2);
+    // Una sola página a la vez: pasar rápido no encola renders viejos.
+    private final ExecutorService pageExecutor = Executors.newSingleThreadExecutor();
+    private int libraryGeneration = 0;   // invalida portadas de listas ya reemplazadas
+    private int libraryLimit = 48;       // paginación de la biblioteca
+    private String librarySignature = "";
+    private String lastSaveSignature = null;
+    private String richCacheKey = "";
+    private CharSequence richCache = null;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private String filter = "Todos";
@@ -406,12 +427,100 @@ public class MainActivity extends Activity {
                 (int) (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * f));
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
-        if (current != null && prefs.getBoolean("volumeKeys", false)
-                && e.getAction() == KeyEvent.ACTION_DOWN) {
-            if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN) { stepUnit(rtl && isPageFormat(current) ? -1 : 1); return true; }
-            if (e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP) { stepUnit(rtl && isPageFormat(current) ? 1 : -1); return true; }
+        if (current != null && e.getAction() == KeyEvent.ACTION_DOWN) {
+            // TV / teclado / plegable: flechas y RePág/AvPág pasan página.
+            // En la biblioteca no se intercepta: ahí las flechas mueven el foco.
+            int back = rtl && isPageFormat(current) ? 1 : -1;
+            int fwd = rtl && isPageFormat(current) ? -1 : 1;
+            // Si el foco está en un botón/seekbar, las flechas mueven el
+            // foco (o ajustan la barra), no pasan página.
+            View focused = getCurrentFocus();
+            boolean controlFocused = focused instanceof Button
+                    || focused instanceof SeekBar || focused instanceof CheckBox
+                    || focused instanceof EditText;
+            switch (e.getKeyCode()) {
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (!controlFocused) { stepUnit(fwd); return true; }
+                    break;
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                    stepUnit(fwd); return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    if (!controlFocused) { stepUnit(back); return true; }
+                    break;
+                case KeyEvent.KEYCODE_PAGE_UP:
+                    stepUnit(back); return true;
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                    if (!ttsChunks.isEmpty()) {
+                        if (ttsPlaying) pauseTts(); else resumeTts();
+                        return true;
+                    }
+                    break;
+                case KeyEvent.KEYCODE_VOLUME_DOWN:
+                    if (prefs.getBoolean("volumeKeys", false)) { stepUnit(fwd); return true; }
+                    break;
+                case KeyEvent.KEYCODE_VOLUME_UP:
+                    if (prefs.getBoolean("volumeKeys", false)) { stepUnit(back); return true; }
+                    break;
+                default: break;
+            }
         }
         return super.dispatchKeyEvent(e);
+    }
+
+    // Pantalla actual en dp: base para tablet/TV/plegable sin adivinar píxeles.
+    private int screenWidthDp() {
+        int w = getResources().getConfiguration().screenWidthDp;
+        if (w > 0 && w != Configuration.SCREEN_WIDTH_DP_UNDEFINED) return w;
+        return (int) (getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density);
+    }
+    private Boolean tvCache = null, lowRamCache = null;
+    private boolean isTv() {
+        if (tvCache != null) return tvCache;
+        UiModeManager ui = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+        tvCache = (ui != null && ui.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION)
+                || (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
+                == Configuration.UI_MODE_TYPE_TELEVISION;
+        return tvCache;
+    }
+    private boolean lowRam() {
+        if (lowRamCache != null) return lowRamCache;
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        lowRamCache = am != null && am.isLowRamDevice();
+        return lowRamCache;
+    }
+    // Columna de lectura cómoda: en tablet/TV el texto no se estira de borde
+    // a borde; el sobrante se reparte como margen lateral.
+    private int readerSidePaddingPx() {
+        int margin = dp(rInt("margin", 22));
+        int extraDp = Math.max(0, (screenWidthDp() - 760) / 2);
+        return margin + dp(extraDp);
+    }
+    private String appVersion() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { return "1.4.4"; }
+    }
+    // String.join es API 26; esto mantiene Android 7 (API 24) sin desugar extra.
+    private static String joinParts(List<String> parts, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // El sistema pide memoria: suelta cachés antes de que mate la app.
+        if (level >= TRIM_MEMORY_MODERATE) {
+            coverCache.evictAll();
+            pageCache.evictAll();
+            richCache = null; richCacheKey = "";
+        } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            coverCache.trimToSize(coverCache.maxSize() / 2);
+            pageCache.trimToSize(pageCache.maxSize() / 2);
+        }
     }
 
     @Override protected void onCreate(Bundle saved) {
@@ -509,6 +618,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         handler.removeCallbacks(readerStatusTick);
         coverExecutor.shutdownNow();
+        pageExecutor.shutdownNow();
         stopAutoScroll();
         stopTtsCenter();
         if (mediaSession != null) { mediaSession.setActive(false); mediaSession.release(); }
@@ -587,13 +697,21 @@ public class MainActivity extends Activity {
         try {
             JSONArray a = new JSONArray();
             for (Book b : books) a.put(b.toJson());
-            writeTextFile(new File(getFilesDir(), "library.json"), a.toString());
             JSONArray m = new JSONArray();
             for (Bookmark b : bookmarks) m.put(b.toJson());
-            writeTextFile(new File(getFilesDir(), "bookmarks.json"), m.toString());
             JSONArray ha = new JSONArray();
             for (Highlight h : highlights) ha.put(h.toJson());
-            writeTextFile(new File(getFilesDir(), "highlights.json"), ha.toString());
+            String libJson = a.toString(), bmJson = m.toString(), hlJson = ha.toString();
+            // onPause + guardado del lector llaman seguido: si el contenido
+            // es el mismo, no se reescriben los JSON ni se toca el widget.
+            String signature = libJson.hashCode() + ":" + libJson.length()
+                    + ":" + bmJson.hashCode() + ":" + bmJson.length()
+                    + ":" + hlJson.hashCode() + ":" + hlJson.length();
+            if (signature.equals(lastSaveSignature)) return;
+            lastSaveSignature = signature;
+            writeTextFile(new File(getFilesDir(), "library.json"), libJson);
+            writeTextFile(new File(getFilesDir(), "bookmarks.json"), bmJson);
+            writeTextFile(new File(getFilesDir(), "highlights.json"), hlJson);
             Book cont = null;
             for (Book b : books) if (b.lastRead > 0 && !b.finished && (cont == null || b.lastRead > cont.lastRead)) cont = b;
             String widgetCover = "";
@@ -643,6 +761,26 @@ public class MainActivity extends Activity {
     // ---------- Utilidades UI ----------
     private int dp(int v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
 
+    private GradientDrawable roundedStroke(int color, int radiusDp, int strokeColor, int strokeDp) {
+        GradientDrawable g = rounded(color, radiusDp);
+        g.setStroke(Math.max(1, dp(strokeDp)), strokeColor);
+        return g;
+    }
+    // Fondo con foco visible: en TV/teclado se ve qué tarjeta está elegida.
+    private StateListDrawable focusableBackground(Theme t, int color, int radiusDp) {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_focused},
+                roundedStroke(color, radiusDp, t.accent, 3));
+        states.addState(new int[]{android.R.attr.state_pressed},
+                roundedStroke(blend(color, t.accent, 0.22f), radiusDp, t.accent, 2));
+        states.addState(new int[]{}, rounded(color, radiusDp));
+        return states;
+    }
+    private void makeFocusable(View v) {
+        v.setFocusable(true);
+        v.setFocusableInTouchMode(false);
+    }
+
     private GradientDrawable rounded(int color, int radiusDp) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
@@ -670,7 +808,7 @@ public class MainActivity extends Activity {
     private Button btn(String s, int bg, int fg) {
         Button b = new Button(this);
         b.setText(s); b.setTextColor(fg); b.setAllCaps(false);
-        b.setBackground(rounded(bg, 20));
+        b.setBackground(focusableBackground(theme(), bg, 20));
         b.setPadding(dp(16), dp(10), dp(16), dp(10));
         b.setMinHeight(dp(48));
         b.setMinWidth(dp(48));
@@ -724,8 +862,10 @@ public class MainActivity extends Activity {
     }
     private SeekBar seek() {
         SeekBar s = new SeekBar(this);
-        s.setMinHeight(dp(48));
-        s.setMinWidth(dp(48));
+        // setMinimum* (API 1), no setMin* de ProgressBar (API 29): con el
+        // otro, abrir el lector/Ajustes cerraba la app en Android 8-9.
+        s.setMinimumHeight(dp(48));
+        s.setMinimumWidth(dp(48));
         if (eink()) { s.setProgressTintList(ColorStateList.valueOf(Color.BLACK)); s.setThumbTintList(ColorStateList.valueOf(Color.BLACK)); }
         s.setPadding(dp(16), dp(12), dp(16), dp(12));
         return s;
@@ -737,8 +877,16 @@ public class MainActivity extends Activity {
     }
     private int gridColumns() {
         int cols = Math.max(2, Math.min(4, prefs.getInt("gridCols", 3)));
-        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        return landscape ? Math.min(6, cols + 2) : cols;
+        // Por ancho real: teléfono 2-4, tablet/plegable abierto más,
+        // TV hasta 10. La preferencia del usuario sigue siendo la base.
+        int w = screenWidthDp();
+        if (w >= 1280) cols += 6;
+        else if (w >= 960) cols += 4;
+        else if (w >= 720) cols += 3;
+        else if (w >= 600) cols += 2;
+        else if (getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE) cols += 2;
+        return Math.max(2, Math.min(10, cols));
     }
 
     private LinearLayout.LayoutParams lp(int w, int h) { return new LinearLayout.LayoutParams(w, h); }
@@ -790,7 +938,8 @@ public class MainActivity extends Activity {
             if (lightBg || eink()) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
         }
-        getWindow().setNavigationBarDividerColor(eink() ? Color.BLACK : Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 28)
+            getWindow().setNavigationBarDividerColor(eink() ? Color.BLACK : Color.TRANSPARENT);
         getWindow().getDecorView().setSystemUiVisibility(flags);
         if (current != null && prefs.getBoolean("keepScreen", false))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -809,7 +958,8 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(t.bg);
-        root.setPadding(dp(16), dp(14), dp(16), dp(10));
+        int sidePad = isTv() ? dp(40) : dp(16); // TV: lejos del borde (overscan)
+        root.setPadding(sidePad, isTv() ? dp(28) : dp(14), sidePad, dp(10));
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
@@ -847,7 +997,6 @@ public class MainActivity extends Activity {
             final Book cb = cont;
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(rounded(t.accent, 16));
             card.setPadding(dp(16), dp(12), dp(16), dp(12));
             card.addView(tv("▶ Continuar leyendo", 13, t.onAccent, true));
             TextView contTitle = tv(cb.title, 18, t.onAccent, true);
@@ -856,6 +1005,8 @@ public class MainActivity extends Activity {
             card.addView(tv(cb.format + " · " + Math.round(cb.progress * 100) + "% leído", 13, t.onAccent, false));
             card.setContentDescription("Continuar leyendo " + cb.title + ", "
                     + Math.round(cb.progress * 100) + " por ciento leído");
+            card.setBackground(focusableBackground(t, t.accent, 16));
+            makeFocusable(card);
             card.setOnClickListener(v -> openBook(cb));
             LinearLayout.LayoutParams cp = lpMatch(); cp.topMargin = dp(12);
             root.addView(card, cp);
@@ -1022,9 +1173,31 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private void addMoreButton(LinearLayout list, Theme t, int total, int shown) {
+        if (shown >= total) return;
+        Button more = btn("Mostrar más libros (quedan " + (total - shown) + " de " + total + ")",
+                t.surface, t.text);
+        more.setOnClickListener(v -> { libraryLimit += 48; fillBookList(list, t); });
+        LinearLayout.LayoutParams mp = lpMatch(); mp.topMargin = dp(12);
+        list.addView(more, mp);
+    }
+
     private void fillBookList(LinearLayout list, Theme t) {
         list.removeAllViews();
+        libraryGeneration++; // portadas de la lista anterior ya no se decodifican
         List<Book> vis = visibleBooks();
+        // Paginación: dibujar cientos de tarjetas de golpe congela la
+        // biblioteca y encola cientos de portadas. Se dibujan 48 y el
+        // resto entra con «Mostrar más» (buscar/filtrar reinicia el conteo).
+        String signature = filter + "|" + query + "|" + prefs.getInt("libraryStyle", 0)
+                + "|" + sortMode + "|" + books.size() + "|" + privateUnlocked
+                + "|" + gridColumns() + "|" + eink();
+        if (!signature.equals(librarySignature)) {
+            librarySignature = signature;
+            libraryLimit = 48;
+        }
+        List<Book> page = vis.size() > libraryLimit
+                ? new ArrayList<>(vis.subList(0, libraryLimit)) : vis;
         if (vis.isEmpty()) {
             TextView empty = tv(books.isEmpty()
                     ? "Tu biblioteca está vacía.\n\nToca «🔎 Escanear» para buscar EPUB, PDF, TXT, CBZ/CBR, DOCX, ODT, RTF y MOBI en tu teléfono, o «＋ Importar libros» para elegirlos manualmente."
@@ -1072,17 +1245,21 @@ public class MainActivity extends Activity {
             list.addView(tv("📚 Todos tus libros", 19, t.text, true));
             GridLayout grid = new GridLayout(this);
             grid.setColumnCount(gridColumns());
-            for (Book b : vis) grid.addView(bookGridCell(b, t));
+            for (Book b : page) grid.addView(bookGridCell(b, t));
             list.addView(grid, lpMatch());
+            addMoreButton(list, t, vis.size(), page.size());
         } else if (style == 1) {
             GridLayout grid = new GridLayout(this);
             grid.setColumnCount(gridColumns());
-            for (Book b : vis) grid.addView(bookGridCell(b, t));
+            for (Book b : page) grid.addView(bookGridCell(b, t));
             list.addView(grid, lpMatch());
+            addMoreButton(list, t, vis.size(), page.size());
         } else if (style == 3) {
-            for (Book b : vis) list.addView(bookCompactRow(b, t));
+            for (Book b : page) list.addView(bookCompactRow(b, t));
+            addMoreButton(list, t, vis.size(), page.size());
         } else {
-            for (Book b : vis) list.addView(bookRow(b, t));
+            for (Book b : page) list.addView(bookRow(b, t));
+            addMoreButton(list, t, vis.size(), page.size());
         }
     }
 
@@ -1111,16 +1288,20 @@ public class MainActivity extends Activity {
         if (b.coverName != null && !b.coverName.isEmpty()) {
             File cf = new File(coversDir(), b.coverName);
             if (cf.exists()) {
-                String key = cf.getAbsolutePath() + "|" + cf.lastModified() + "|" + wDp + "x" + hDp;
+                String key = cf.getAbsolutePath() + "|" + cf.lastModified() + "|" + wDp + "x" + hDp
+                        + (eink() ? "|eink" : "");
                 frame.setTag(key);
                 Bitmap cached = coverCache.get(key);
                 if (cached != null) {
                     addCoverBitmap(frame, placeholder, cached, t);
                 } else {
-                    // Decodificar fuera de pantalla: buscar/desplazar una
-                    // biblioteca grande ya no se congela por cada portada.
+                    // Decodificar fuera de pantalla y solo si esta lista sigue
+                    // viva: buscar rápido ya no encola portadas de listas viejas.
+                    // Tamaño justo (1.25x el hueco, no 2x): 4 veces menos memoria.
+                    final int gen = libraryGeneration;
                     coverExecutor.execute(() -> {
-                        Bitmap bmp = decodeSampled(cf, dp(wDp) * 2, dp(hDp) * 2);
+                        if (gen != libraryGeneration) return;
+                        Bitmap bmp = decodeSampled(cf, dp(wDp) * 5 / 4, dp(hDp) * 5 / 4);
                         if (bmp == null) return;
                         coverCache.put(key, bmp);
                         handler.post(() -> {
@@ -1169,7 +1350,8 @@ public class MainActivity extends Activity {
     private View bookRow(Book b, Theme t) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setBackground(rounded(t.surface, 16));
+        row.setBackground(focusableBackground(t, t.surface, 16));
+        makeFocusable(row);
         row.setPadding(dp(12), dp(12), dp(12), dp(12));
         row.addView(coverView(b, t, 62, 88));
         LinearLayout info = new LinearLayout(this);
@@ -1218,7 +1400,8 @@ public class MainActivity extends Activity {
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(6), dp(6), dp(6), dp(12));
         int cols = gridColumns();
-        int w = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols - dp(12);
+        int availW = getResources().getDisplayMetrics().widthPixels - dp(isTv() ? 80 : 32);
+        int w = availW / cols - dp(12);
         cell.addView(coverView(b, t, w / Math.max(1, dp(1)), (int) (w * 1.42f) / Math.max(1, dp(1))));
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 13, t.text, true);
         title.setMaxLines(2);
@@ -1226,11 +1409,13 @@ public class MainActivity extends Activity {
         cell.addView(title);
         if (prefs.getBoolean("showRating", true) && b.rating > 0) cell.addView(tv(ratingStars(b), 11, t.accent, false));
         if (prefs.getBoolean("showProgress", true)) cell.addView(tv(Math.round(b.progress * 100) + "%", 12, t.accent, true));
+        cell.setBackground(focusableBackground(t, t.bg, 14));
+        makeFocusable(cell);
         cell.setContentDescription(bookDescription(b));
         cell.setOnClickListener(v -> openBook(b));
         cell.setOnLongClickListener(v -> { bookMenu(b); return true; });
         GridLayout.LayoutParams gp = new GridLayout.LayoutParams();
-        gp.width = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols;
+        gp.width = availW / cols;
         gp.height = GridLayout.LayoutParams.WRAP_CONTENT;
         cell.setLayoutParams(gp);
         return cell;
@@ -1284,11 +1469,15 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(dp(2), dp(2), dp(2), dp(4));
         int coverW = prefs.getInt("coverSize", 1) == 0 ? 78 : prefs.getInt("coverSize", 1) == 2 ? 116 : 96;
-        for (Book b : shelf) {
+        // Cada estantería muestra 12: una colección enorme no encola
+        // cientos de portadas (el resto está en «Todos tus libros»).
+        List<Book> shown = shelf.size() > 12 ? shelf.subList(0, 12) : shelf;
+        for (Book b : shown) {
             LinearLayout cell = new LinearLayout(this);
             cell.setOrientation(LinearLayout.VERTICAL);
             cell.setGravity(Gravity.CENTER_HORIZONTAL);
-            cell.setBackground(rounded(t.surface, 14));
+            cell.setBackground(focusableBackground(t, t.surface, 14));
+            makeFocusable(cell);
             cell.setPadding(dp(8), dp(8), dp(8), dp(8));
             cell.addView(coverView(b, t, coverW, (int) (coverW * 1.42f)));
             TextView tt = tv(b.title, 13, t.text, true);
@@ -1332,7 +1521,8 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackground(rounded(t.surface, 12));
+        row.setBackground(focusableBackground(t, t.surface, 12));
+        makeFocusable(row);
         row.setPadding(dp(8), dp(7), dp(10), dp(7));
         row.addView(coverView(b, t, 38, 54));
         LinearLayout info = new LinearLayout(this);
@@ -1696,6 +1886,37 @@ public class MainActivity extends Activity {
         return new int[]{added, found};
     }
 
+    // Créditos del creador, visibles en Ajustes (⚙ Opciones y Aa).
+    private void addCredits(LinearLayout box, Theme t) {
+        TextView head = tv("Créditos", 17, t.text, true);
+        LinearLayout.LayoutParams hp = lpMatch(); hp.topMargin = dp(24);
+        box.addView(head, hp);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(focusableBackground(t, t.surface, 16));
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+        card.addView(tv("📚 Tu Libro Flow v" + appVersion(), 17, t.text, true));
+        card.addView(tv("Creado por Brandon Alberto Mendoza Morales (zakponeck)", 15, t.text, false));
+        card.addView(tv("Código original desde cero. Universal: teléfono, tablet, "
+                + "plegable, TV y E-Ink, desde Android 7. Sin DRM, AZW3 ni DjVu.",
+                13, t.muted, false));
+        LinearLayout.LayoutParams cp = lpMatch(); cp.topMargin = dp(10);
+        box.addView(card, cp);
+        Button mail = btn("✉ vargvikernes05@gmail.com", t.accent, t.onAccent);
+        mail.setContentDescription("Escribir a zakponeck: vargvikernes05@gmail.com");
+        mail.setOnClickListener(v -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_SENDTO,
+                        Uri.parse("mailto:vargvikernes05@gmail.com"));
+                i.putExtra(Intent.EXTRA_SUBJECT, "Tu Libro Flow v" + appVersion());
+                startActivity(i);
+            } catch (Exception e) {
+                toast("Correo del creador: vargvikernes05@gmail.com");
+            }
+        });
+        box.addView(mail, optionLp());
+    }
+
     private void libraryOptions() {
         Theme t = theme();
         ScrollView sv = new ScrollView(this);
@@ -1851,7 +2072,8 @@ public class MainActivity extends Activity {
         importStyle.setOnClickListener(v -> importPersonalization());
         box.addView(importStyle, optionLp());
 
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⚙ Biblioteca y escaneo").setView(sv)
+        addCredits(box, t);
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⚙ Opciones y ajustes").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> showLibrary()).show();
     }
 
@@ -2066,7 +2288,7 @@ public class MainActivity extends Activity {
     private void libraryMenu(View anchor) {
         PopupMenu pm = new PopupMenu(new ContextThemeWrapper(this, dialogThemeRes()), anchor);
         pm.getMenu().add("🔎 Escanear libros ahora");
-        pm.getMenu().add("⚙ Biblioteca y escaneo");
+        pm.getMenu().add("⚙ Opciones y ajustes");
         pm.getMenu().add("🎨 Tema: " + theme().name);
         pm.getMenu().add("↕ Ordenar biblioteca");
         pm.getMenu().add("📊 Estadísticas");
@@ -2191,8 +2413,9 @@ public class MainActivity extends Activity {
     }
 
     private void about() {
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tu Libro Flow v1.4.2")
-                .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tu Libro Flow v" + appVersion())
+                .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n"
+                        + "Contacto: vargvikernes05@gmail.com\n\n"
                         + "Lee EPUB, PDF, TXT, CBZ/CBR (RAR5), DOCX, ODT, RTF y MOBI sin conexión, con biblioteca Material 3, modo E-Ink, OPDS, WebDAV, perfiles y ajustes por libro, privados con PIN, vocabulario, temas, "
                         + "marcadores, búsqueda en todos los libros y lectura en voz alta con controles MediaSession.\n\n"
                         + "Código original; no copia código ni recursos de Moon+ Reader.")
@@ -2402,6 +2625,8 @@ public class MainActivity extends Activity {
             int sample = 1;
             while (o.outWidth / (sample * 2) >= reqW && o.outHeight / (sample * 2) >= reqH) sample *= 2;
             o.inJustDecodeBounds = false; o.inSampleSize = sample;
+            // E-Ink / poca RAM: RGB_565 usa la mitad de memoria por portada.
+            if (eink() || lowRam()) o.inPreferredConfig = Bitmap.Config.RGB_565;
             return BitmapFactory.decodeFile(f.getAbsolutePath(), o);
         } catch (Exception e) { return null; }
     }
@@ -2582,7 +2807,7 @@ public class MainActivity extends Activity {
             if (seg.equals("..")) { if (!parts.isEmpty()) parts.remove(parts.size() - 1); }
             else if (!seg.equals(".") && !seg.isEmpty()) parts.add(seg);
         }
-        return String.join("/", parts);
+        return joinParts(parts, "/");
     }
 
     private boolean isImage(String name) {
@@ -2874,6 +3099,7 @@ public class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(readerBackground(t));
+        if (isTv()) root.setPadding(dp(24), dp(16), dp(24), dp(16));
         barsVisible = !rBool("focusMode", false);
 
         // Barra superior
@@ -2923,8 +3149,8 @@ public class MainActivity extends Activity {
             readerScroll = new ScrollView(this);
             if (eink()) readerScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
             readerText = new TextView(this);
-            int margin = rInt("margin", 22);
-            readerText.setPadding(dp(margin), dp(18), dp(margin), dp(60));
+            int side = readerSidePaddingPx();
+            readerText.setPadding(side, dp(18), side, dp(60));
             readerText.setTextIsSelectable(true);
             readerScroll.addView(readerText);
             root.addView(readerScroll, lp(LinearLayout.LayoutParams.MATCH_PARENT, 0));
@@ -3050,7 +3276,7 @@ public class MainActivity extends Activity {
                 String rem = estimatedRemaining();
                 if (!rem.isEmpty()) parts.add(rem);
             }
-            readerStatusLabel.setText(String.join("  ·  ", parts));
+            readerStatusLabel.setText(joinParts(parts, "  ·  "));
             readerStatusLabel.setVisibility(parts.isEmpty() ? View.GONE : View.VISIBLE);
             int breakMin = prefs.getInt("breakReminderMin", 0);
             if (breakMin > 0 && readerStart > 0) {
@@ -3262,8 +3488,16 @@ public class MainActivity extends Activity {
             if (current.format.equals("EPUB") && unit < chapterHtmls.size()
                     && !chapterHtmls.get(unit).isEmpty()) {
                 // Render completo: centrado, encabezados e imágenes a tamaño correcto.
-                readerText.setText(epubRichText(chapterHtmls.get(unit),
-                        unit < chapterHrefs.size() ? chapterHrefs.get(unit) : ""));
+                // Caché de un capítulo: rotar o tocar Aa no vuelve a parsear
+                // el HTML ni a decodificar las imágenes del capítulo.
+                String key = current.id + "|" + unit + "|" + screenWidthDp()
+                        + "|" + rInt("margin", 22) + "|" + chapterHtmls.get(unit).length();
+                if (!key.equals(richCacheKey) || richCache == null) {
+                    richCache = epubRichText(chapterHtmls.get(unit),
+                            unit < chapterHrefs.size() ? chapterHrefs.get(unit) : "");
+                    richCacheKey = key;
+                }
+                readerText.setText(richCache);
             } else {
                 readerText.setText((title.isEmpty() ? "" : title + "\n\n") + chapterTexts.get(unit));
             }
@@ -3280,7 +3514,25 @@ public class MainActivity extends Activity {
         final int page = unit;
         if (b == null || page < 0) return;
         if ((b.format.equals("CBZ") || b.format.equals("CBR")) && page >= cbzEntries.size()) return;
-        new Thread(() -> {
+        // Ancho según pantalla: teléfono no renderiza de más, tablet/TV
+        // no se queda con una página borrosa estirada.
+        final int targetW = Math.max(900, Math.min(1700,
+                getResources().getDisplayMetrics().widthPixels));
+        final boolean dbl = rBool("doublePage", false);
+        final boolean crop = rBool("pageCrop", false);
+        final boolean invert = rBool("pageInvert", false);
+        final boolean gray = eink();
+        final String key = b.id + "|" + page + "|" + targetW + "|" + dbl
+                + "|" + crop + "|" + invert + "|" + gray + "|" + rtl;
+        Bitmap cached = pageCache.get(key);
+        if (cached != null) {
+            if (pageImage != null) pageImage.setBitmap(cached);
+            return;
+        }
+        // Un hilo y descarte de páginas viejas: pasar rápido no acumula
+        // renders que ya nadie va a ver (batería y memoria).
+        pageExecutor.execute(() -> {
+            if (current != b || unit != page) return;
             Bitmap bmp = null;
             try {
                 if (b.format.equals("CBZ") || b.format.equals("CBR")) {
@@ -3290,10 +3542,11 @@ public class MainActivity extends Activity {
                         o.inJustDecodeBounds = true;
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
                         int sample = 1;
-                        while (o.outWidth / (sample * 2) >= 1600) sample *= 2;
+                        while (o.outWidth / (sample * 2) >= targetW) sample *= 2;
                         o.inJustDecodeBounds = false; o.inSampleSize = sample;
+                        if (gray || lowRam()) o.inPreferredConfig = Bitmap.Config.RGB_565;
                         bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
-                        if (rBool("doublePage", false) && page + 1 < cbzEntries.size() && bmp != null) {
+                        if (dbl && page + 1 < cbzEntries.size() && bmp != null) {
                             byte[] b2 = readComicEntry(b, bookFile(b), cbzEntries.get(page + 1), 24 * 1024 * 1024);
                             Bitmap second = b2 == null ? null : BitmapFactory.decodeByteArray(b2, 0, b2.length, o);
                             if (second != null) {
@@ -3311,8 +3564,14 @@ public class MainActivity extends Activity {
                 } else if (pdf != null) {
                     synchronized (MainActivity.this) {
                         PdfRenderer.Page pg = pdf.openPage(page);
-                        int w = 1400;
+                        int w = targetW;
                         int h = Math.max(1, w * pg.getHeight() / Math.max(1, pg.getWidth()));
+                        // Techo de memoria por página en PDFs muy altos.
+                        if ((long) w * h > 6_000_000L) {
+                            float f = (float) Math.sqrt(6_000_000.0 / ((double) w * h));
+                            w = Math.max(320, (int) (w * f));
+                            h = Math.max(320, (int) (h * f));
+                        }
                         bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                         bmp.eraseColor(Color.WHITE);
                         pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
@@ -3320,17 +3579,17 @@ public class MainActivity extends Activity {
                     }
                 }
             } catch (Exception ignored) { }
-            if (bmp != null && rBool("pageCrop", false)) {
+            if (bmp != null && crop) {
                 int cx = (int) (bmp.getWidth() * 0.04), cy = (int) (bmp.getHeight() * 0.04);
                 if (bmp.getWidth() - cx * 2 > 50 && bmp.getHeight() - cy * 2 > 50)
                     bmp = Bitmap.createBitmap(bmp, cx, cy, bmp.getWidth() - cx * 2, bmp.getHeight() - cy * 2);
             }
-            if (bmp != null && (rBool("pageInvert", false) || eink())) {
+            if (bmp != null && (invert || gray)) {
                 Bitmap outBmp = Bitmap.createBitmap(bmp.getWidth(), bmp.getHeight(), Bitmap.Config.ARGB_8888);
                 android.graphics.Canvas cv = new android.graphics.Canvas(outBmp);
                 Paint paint = new Paint();
                 ColorMatrix cm = new ColorMatrix();
-                if (rBool("pageInvert", false) && !eink()) {
+                if (invert && !gray) {
                     cm.set(new float[]{-1,0,0,0,255, 0,-1,0,0,255, 0,0,-1,0,255, 0,0,0,1,0});
                 } else {
                     cm.setSaturation(0);
@@ -3339,6 +3598,7 @@ public class MainActivity extends Activity {
                 cv.drawBitmap(bmp, 0, 0, paint);
                 bmp = outBmp;
             }
+            if (bmp != null) pageCache.put(key, bmp);
             final Bitmap bmpF = bmp;
             handler.post(() -> {
                 if (current == b && unit == page && pageImage != null) {
@@ -3346,7 +3606,7 @@ public class MainActivity extends Activity {
                     else toast("No se pudo mostrar esta página");
                 }
             });
-        }).start();
+        });
     }
 
     private void readerMenu(View anchor) {
@@ -3536,9 +3796,11 @@ public class MainActivity extends Activity {
                 if (unit < current.totalUnits - 1) { goToUnit(unit + 1, 0); }
                 else { stopAutoScroll(); toast("Fin del libro 🎉"); return; }
             } else {
-                readerScroll.scrollBy(0, Math.max(1, prefs.getInt("autoSpeed", 2)));
+                // E-Ink: pasos más grandes y menos refrescos por segundo.
+                int step = Math.max(1, prefs.getInt("autoSpeed", 2)) * (eink() ? 8 : 1);
+                readerScroll.scrollBy(0, step);
             }
-            handler.postDelayed(this, 50);
+            handler.postDelayed(this, eink() ? 400 : 50);
         }
     };
     private void toggleAutoScroll() {
@@ -3802,6 +4064,7 @@ public class MainActivity extends Activity {
         dbl.setChecked(rBool("doublePage", false));
         dbl.setOnCheckedChangeListener((v, checked) -> putRBool("doublePage", checked));
         box.addView(dbl, lpMatch());
+        addCredits(box, t);
 
         new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Aa · Ajustes de lectura").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> {
@@ -3843,8 +4106,8 @@ public class MainActivity extends Activity {
         readerText.setTypeface(rBool("boldText", false) ? Typeface.create(base, Typeface.BOLD) : base);
         readerText.setLetterSpacing(rInt("letterSpacing", 0) / 100f);
         applyAlignment(readerText);
-        int margin = rInt("margin", 22);
-        readerText.setPadding(dp(margin), dp(18), dp(margin), dp(60));
+        int side = readerSidePaddingPx();
+        readerText.setPadding(side, dp(18), side, dp(60));
         int opacity = Math.max(55, Math.min(100, rInt("textOpacity", 100)));
         readerText.setTextColor(Color.argb(opacity * 255 / 100,
                 Color.red(t.text), Color.green(t.text), Color.blue(t.text)));
@@ -3919,20 +4182,30 @@ public class MainActivity extends Activity {
             }
         });
     }
+    private int appliedTtsRate = -1, appliedTtsPitch = -1;
     private void applyTtsSettings() {
         if (!ttsReady) return;
-        tts.setSpeechRate(prefs.getInt("ttsRate", 100) / 100f);
-        tts.setPitch(prefs.getInt("ttsPitch", 100) / 100f);
+        int rate = prefs.getInt("ttsRate", 100);
+        int pitch = prefs.getInt("ttsPitch", 100);
+        // Solo cuando cambian: cada parte leída ya no hace dos llamadas
+        // extra al motor de voz.
+        if (rate != appliedTtsRate) { tts.setSpeechRate(rate / 100f); appliedTtsRate = rate; }
+        if (pitch != appliedTtsPitch) { tts.setPitch(pitch / 100f); appliedTtsPitch = pitch; }
     }
+    private String lastTtsMetaKey = "";
     private void updateTtsCenter(boolean playing) {
         if (mediaSession == null) return;
         String title = current == null ? "Tu Libro Flow" : current.title;
         String chapter = unit < chapterTitles.size() ? chapterTitles.get(unit) : "Capítulo " + (unit + 1);
-        mediaSession.setMetadata(new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, chapter)
-                .putString(MediaMetadata.METADATA_KEY_ALBUM, "Tu Libro Flow · Voz")
-                .build());
+        String metaKey = title + "|" + chapter;
+        if (!metaKey.equals(lastTtsMetaKey)) {
+            lastTtsMetaKey = metaKey;
+            mediaSession.setMetadata(new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, chapter)
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, "Tu Libro Flow · Voz")
+                    .build());
+        }
         long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
                 | PlaybackState.ACTION_STOP | PlaybackState.ACTION_SKIP_TO_NEXT
                 | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
@@ -4127,21 +4400,33 @@ public class MainActivity extends Activity {
                     toast("✓ Pronunciaciones guardadas");
                 }).setNegativeButton("Cancelar", null).show();
     }
+    private String cachedPronRules = null;
+    private final List<Pattern> cachedPronPatterns = new ArrayList<>();
+    private final List<String> cachedPronReplacements = new ArrayList<>();
     private String applyTtsPronunciations(String text) {
         String rules = prefs.getString("ttsReplacements", "");
         if (rules.trim().isEmpty()) return text;
-        String out = text;
-        for (String line : rules.split("\n")) {
-            int eq = line.indexOf('=');
-            if (eq <= 0) continue;
-            String from = line.substring(0, eq).trim();
-            String to = line.substring(eq + 1).trim();
-            if (from.isEmpty() || to.isEmpty()) continue;
-            try {
-                out = Pattern.compile("(?i)(?<![\\p{L}\\p{N}])" + Pattern.quote(from) + "(?![\\p{L}\\p{N}])")
-                        .matcher(out).replaceAll(Matcher.quoteReplacement(to));
-            } catch (Exception ignored) { }
+        // Patrones compilados una vez por reglas, no por capítulo.
+        if (!rules.equals(cachedPronRules)) {
+            cachedPronRules = rules;
+            cachedPronPatterns.clear();
+            cachedPronReplacements.clear();
+            for (String line : rules.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq <= 0) continue;
+                String from = line.substring(0, eq).trim();
+                String to = line.substring(eq + 1).trim();
+                if (from.isEmpty() || to.isEmpty()) continue;
+                try {
+                    cachedPronPatterns.add(Pattern.compile(
+                            "(?i)(?<![\\p{L}\\p{N}])" + Pattern.quote(from) + "(?![\\p{L}\\p{N}])"));
+                    cachedPronReplacements.add(Matcher.quoteReplacement(to));
+                } catch (Exception ignored) { }
+            }
         }
+        String out = text;
+        for (int i = 0; i < cachedPronPatterns.size(); i++)
+            out = cachedPronPatterns.get(i).matcher(out).replaceAll(cachedPronReplacements.get(i));
         return out;
     }
 
@@ -4260,7 +4545,14 @@ public class MainActivity extends Activity {
 
     // ---------- v1.3: formatos, OPDS, WebDAV y herramientas ----------
     private List<String> comicImages(Book b, File f) throws Exception {
-        if (b.format.equals("CBR")) return cbrImages(f);
+        if (b.format.equals("CBR")) {
+            // junrar usa java.nio.file e Instant (API 26): en Android 7 el
+            // resto de formatos sí funciona, CBR/RAR pide Android 8+.
+            if (Build.VERSION.SDK_INT < 26)
+                throw new Exception("CBR/RAR necesita Android 8 o superior en este equipo; "
+                        + "EPUB, PDF, TXT y CBZ sí funcionan aquí");
+            return cbrImages(f);
+        }
         return cbzImages(f);
     }
     private List<String> cbrImages(File f) throws Exception {
@@ -4280,6 +4572,7 @@ public class MainActivity extends Activity {
     }
     private byte[] readComicEntry(Book b, File f, String entry, int maxBytes) {
         if (!b.format.equals("CBR")) return readZipEntry(f, entry, maxBytes);
+        if (Build.VERSION.SDK_INT < 26) return null; // ver comicImages
         try {
             ArchiveOptions opts = ArchiveOptions.builder().maxDictionarySize(512L * 1024 * 1024).build();
             try (Archive archive = new Archive(f, opts)) {
@@ -4527,7 +4820,8 @@ public class MainActivity extends Activity {
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
             if (o.outWidth <= 0) return null;
-            int avail = getResources().getDisplayMetrics().widthPixels - dp(rInt("margin", 22) * 2 + 8);
+            int avail = Math.max(dp(200), getResources().getDisplayMetrics().widthPixels
+                    - readerSidePaddingPx() * 2 - dp(8));
             int sample = 1;
             while (o.outWidth / (sample * 2) >= avail) sample *= 2;
             o.inJustDecodeBounds = false; o.inSampleSize = sample;
