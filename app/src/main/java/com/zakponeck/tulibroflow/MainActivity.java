@@ -41,6 +41,7 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.InputType;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
@@ -50,6 +51,7 @@ import android.text.style.AlignmentSpan;
 import android.text.style.ImageSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -107,6 +109,7 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 import java.util.Calendar;
 import java.util.HashSet;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Tu Libro Flow — lector propio de Brandon (zakponeck).
@@ -242,9 +245,17 @@ public class MainActivity extends Activity {
     private static final int THEME_EINK = 9;
 
     private SharedPreferences prefs;
-    private final List<Book> books = new ArrayList<>();
-    private final List<Bookmark> bookmarks = new ArrayList<>();
-    private final List<Highlight> highlights = new ArrayList<>();
+    // CopyOnWrite: el escaneo/importación agregan desde hilos de fondo
+    // mientras la biblioteca se dibuja; iterar nunca debe cerrar la app.
+    private final List<Book> books = new CopyOnWriteArrayList<>();
+    private final List<Bookmark> bookmarks = new CopyOnWriteArrayList<>();
+    private final List<Highlight> highlights = new CopyOnWriteArrayList<>();
+    private boolean openingBook = false;
+    private Runnable pendingSearch;
+    private final LruCache<String, Bitmap> coverCache = new LruCache<String, Bitmap>(
+            (int) Math.max(4 * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)) {
+        @Override protected int sizeOf(String key, Bitmap bmp) { return bmp.getByteCount(); }
+    };
     private Book coverTarget;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -403,7 +414,8 @@ public class MainActivity extends Activity {
         gridMode = prefs.getBoolean("grid", false);
         sortMode = prefs.getInt("sort", 0);
         loadData();
-        initTts();
+        // La voz (TTS) se inicia solo cuando se usa: arranque más rápido
+        // y menos batería si Brandon solo viene a leer en silencio.
         showLibrary();
         if (prefs.getBoolean("autoScan", true)) handler.postDelayed(() -> scanLibrary(false), 600);
         Intent in = getIntent();
@@ -414,6 +426,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (current != null && readerStatusLabel != null) {
+            handler.removeCallbacks(readerStatusTick);
+            handler.post(readerStatusTick);
+        }
         if (scanAfterPermission && hasScanAccess()) {
             scanAfterPermission = false;
             handler.postDelayed(() -> scanLibrary(true), 400);
@@ -422,6 +438,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        // En segundo plano nada debe seguir gastando: ni el reloj del
+        // lector, ni el desplazamiento automático, ni guardados tardíos.
+        handler.removeCallbacks(readerStatusTick);
+        handler.removeCallbacks(pendingReaderSave);
+        stopAutoScroll();
         saveReaderPosition();
         saveData();
     }
@@ -469,23 +490,52 @@ public class MainActivity extends Activity {
 
     private void loadData() {
         books.clear(); bookmarks.clear(); highlights.clear();
+        // Cada archivo por separado: si uno se daña, los demás cargan igual
+        // y se intenta recuperar desde la copia .bak del guardado anterior.
+        for (Object[] item : new Object[][]{
+                {"library.json", 0}, {"bookmarks.json", 1}, {"highlights.json", 2}}) {
+            String name = (String) item[0];
+            int kind = (Integer) item[1];
+            JSONArray a = readJsonArray(new File(getFilesDir(), name));
+            if (a == null) continue;
+            for (int i = 0; i < a.length(); i++) {
+                try {
+                    JSONObject o = a.getJSONObject(i);
+                    if (kind == 0) books.add(Book.fromJson(o));
+                    else if (kind == 1) bookmarks.add(Bookmark.fromJson(o));
+                    else highlights.add(Highlight.fromJson(o));
+                } catch (Exception ignored) { /* una entrada mala no tumba la biblioteca */ }
+            }
+        }
+    }
+
+    private JSONArray readJsonArray(File f) {
+        if (!f.exists()) return null;
         try {
-            File f = new File(getFilesDir(), "library.json");
-            if (f.exists()) {
-                JSONArray a = new JSONArray(readTextFile(f));
-                for (int i = 0; i < a.length(); i++) books.add(Book.fromJson(a.getJSONObject(i)));
+            return new JSONArray(readTextFile(f));
+        } catch (Exception corrupt) {
+            // Conserva el archivo dañado (nunca se borra en silencio) y
+            // recupera la copia anterior si existe.
+            try {
+                File keep = new File(f.getParentFile(),
+                        f.getName() + ".corrupto-" + System.currentTimeMillis());
+                copyFile(f, keep);
+            } catch (Exception ignored) { }
+            File bak = new File(f.getParentFile(), f.getName() + ".bak");
+            if (bak.exists()) {
+                try { return new JSONArray(readTextFile(bak)); }
+                catch (Exception ignored) { }
             }
-            File hf = new File(getFilesDir(), "highlights.json");
-            if (hf.exists()) {
-                JSONArray a = new JSONArray(readTextFile(hf));
-                for (int i = 0; i < a.length(); i++) highlights.add(Highlight.fromJson(a.getJSONObject(i)));
-            }
-            File m = new File(getFilesDir(), "bookmarks.json");
-            if (m.exists()) {
-                JSONArray a = new JSONArray(readTextFile(m));
-                for (int i = 0; i < a.length(); i++) bookmarks.add(Bookmark.fromJson(a.getJSONObject(i)));
-            }
-        } catch (Exception ignored) { }
+            return null;
+        }
+    }
+
+    private void copyFile(File from, File to) throws Exception {
+        try (InputStream in = new FileInputStream(from);
+             OutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[8192]; int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        }
     }
 
     private void saveData() {
@@ -524,8 +574,25 @@ public class MainActivity extends Activity {
         }
         return out.toString("UTF-8");
     }
+    // Guardado atómico: escribe en .tmp y renombra; si la app se cierra a
+    // mitad, el archivo anterior queda intacto. Los .json conservan .bak.
     private void writeTextFile(File f, String s) throws Exception {
-        try (OutputStream out = new FileOutputStream(f)) { out.write(s.getBytes(StandardCharsets.UTF_8)); }
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
+            out.write(s.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        }
+        if (f.getName().endsWith(".json") && f.exists()) {
+            try { copyFile(f, new File(f.getParentFile(), f.getName() + ".bak")); }
+            catch (Exception ignored) { }
+        }
+        if (!tmp.renameTo(f)) {
+            // Algunos sistemas no renombran sobre un archivo existente.
+            try (OutputStream out = new FileOutputStream(f)) {
+                out.write(s.getBytes(StandardCharsets.UTF_8));
+            }
+            tmp.delete();
+        }
     }
 
     // ---------- Utilidades UI ----------
@@ -610,7 +677,7 @@ public class MainActivity extends Activity {
         if (lightBg || eink()) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         else flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
         getWindow().getDecorView().setSystemUiVisibility(flags);
-        if (prefs.getBoolean("keepScreen", false))
+        if (current != null && prefs.getBoolean("keepScreen", false))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -636,12 +703,19 @@ public class MainActivity extends Activity {
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.addView(tv("📚 Tu Libro Flow", 27, t.text, true));
         int favCount = 0, readingCount = 0;
-        for (Book bk : books) { if (bk.favorite) favCount++; if (bk.lastRead > 0 && !bk.finished) readingCount++; }
-        titles.addView(tv(books.size() + " libros · " + readingCount + " en lectura · ★ " + favCount
+        int visibleCount = 0;
+        for (Book bk : books) {
+            if (bk.hidden) continue; // los privados no se cuentan a la vista
+            visibleCount++;
+            if (bk.favorite) favCount++;
+            if (bk.lastRead > 0 && !bk.finished) readingCount++;
+        }
+        titles.addView(tv(visibleCount + " libros · " + readingCount + " en lectura · ★ " + favCount
                 + (prefs.getBoolean("autoScan", true) ? " · escaneo automático" : ""), 13, t.muted, false));
         head.addView(titles, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) titles.getLayoutParams()).weight = 1;
         Button menu = btn("⋮", t.surface, t.text);
+        menu.setContentDescription("Menú de la biblioteca: escanear, opciones, temas, estadísticas y respaldos");
         menu.setOnClickListener(v -> libraryMenu(v));
         head.addView(menu, lpWrap());
         root.addView(head, lpMatch());
@@ -658,6 +732,8 @@ public class MainActivity extends Activity {
             card.addView(tv("▶ Continuar leyendo", 13, t.onAccent, true));
             card.addView(tv(cb.title, 18, t.onAccent, true));
             card.addView(tv(cb.format + " · " + Math.round(cb.progress * 100) + "% leído", 13, t.onAccent, false));
+            card.setContentDescription("Continuar leyendo " + cb.title + ", "
+                    + Math.round(cb.progress * 100) + " por ciento leído");
             card.setOnClickListener(v -> openBook(cb));
             LinearLayout.LayoutParams cp = lpMatch(); cp.topMargin = dp(12);
             root.addView(card, cp);
@@ -731,8 +807,7 @@ public class MainActivity extends Activity {
         actions.setOrientation(LinearLayout.HORIZONTAL);
         Button imp = btn("＋ Importar libros", t.accent, t.onAccent);
         imp.setOnClickListener(v -> pickBooks());
-        actions.addView(imp, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
-        ((LinearLayout.LayoutParams) imp.getLayoutParams()).weight = 1;
+        actions.addView(imp, lpWrap());
         Button scanBtn = btn(scanning ? "🔎 Escaneando…" : "🔎 Escanear", t.surface, t.text);
         scanBtn.setOnClickListener(v -> scanLibrary(true));
         LinearLayout.LayoutParams sb2 = lpWrap(); sb2.leftMargin = dp(8);
@@ -749,8 +824,13 @@ public class MainActivity extends Activity {
         optBtn.setOnClickListener(v -> libraryOptions());
         LinearLayout.LayoutParams op = lpWrap(); op.leftMargin = dp(8);
         actions.addView(optBtn, op);
+        // Fila deslizable: con letra grande ningún botón queda cortado
+        // fuera de la pantalla (antes «⚙ Opciones» podía quedar tapado).
+        HorizontalScrollView actionsScroll = new HorizontalScrollView(this);
+        actionsScroll.setHorizontalScrollBarEnabled(false);
+        actionsScroll.addView(actions);
         LinearLayout.LayoutParams ap = lpMatch(); ap.topMargin = dp(10);
-        root.addView(actions, ap);
+        root.addView(actionsScroll, ap);
 
         ScrollView scroll = new ScrollView(this);
         LinearLayout list = new LinearLayout(this);
@@ -764,7 +844,11 @@ public class MainActivity extends Activity {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
             public void onTextChanged(CharSequence s, int a, int b, int c) {
                 query = s.toString();
-                fillBookList(list, t);
+                // Espera a que deje de escribir: redibujar portadas en cada
+                // tecla hacía lenta la búsqueda con bibliotecas grandes.
+                if (pendingSearch != null) handler.removeCallbacks(pendingSearch);
+                pendingSearch = () -> fillBookList(list, t);
+                handler.postDelayed(pendingSearch, 180);
             }
             public void afterTextChanged(Editable s) { }
         });
@@ -823,6 +907,10 @@ public class MainActivity extends Activity {
                 Button sample = btn("Crear libro de ejemplo", t.surface, t.text);
                 sample.setOnClickListener(v -> createSampleBook());
                 list.addView(sample, lpMatch());
+            } else {
+                Button clear = btn("Limpiar búsqueda y ver todos", t.surface, t.text);
+                clear.setOnClickListener(v -> { query = ""; filter = "Todos"; showLibrary(); });
+                list.addView(clear, lpMatch());
             }
             return;
         }
@@ -875,7 +963,16 @@ public class MainActivity extends Activity {
         Bitmap bmp = null;
         if (b.coverName != null && !b.coverName.isEmpty()) {
             File cf = new File(coversDir(), b.coverName);
-            if (cf.exists()) bmp = decodeSampled(cf, dp(wDp) * 2, dp(hDp) * 2);
+            if (cf.exists()) {
+                // Caché de portadas: desplazar/buscar ya no re-decodifica
+                // cada imagen desde disco en el hilo de la pantalla.
+                String key = cf.getAbsolutePath() + "|" + cf.lastModified() + "|" + wDp + "x" + hDp;
+                bmp = coverCache.get(key);
+                if (bmp == null) {
+                    bmp = decodeSampled(cf, dp(wDp) * 2, dp(hDp) * 2);
+                    if (bmp != null) coverCache.put(key, bmp);
+                }
+            }
         }
         if (bmp != null) {
             ImageView iv = new ImageView(this);
@@ -914,6 +1011,14 @@ public class MainActivity extends Activity {
         return frame;
     }
 
+    private String bookDescription(Book b) {
+        return b.title
+                + (b.author.isEmpty() ? "" : ", de " + b.author)
+                + ", " + b.format
+                + (b.finished ? ", terminado" : ", " + Math.round(b.progress * 100) + " por ciento leído")
+                + ". Toca para abrir; mantén presionado para opciones";
+    }
+
     private View bookRow(Book b, Theme t) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -925,6 +1030,7 @@ public class MainActivity extends Activity {
         info.setPadding(dp(14), 0, 0, 0);
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 17, t.text, true);
         title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(title);
         if (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty()) info.addView(tv(b.author, 14, t.muted, false));
         String meta = b.format + " · " + humanSize(b.size)
@@ -951,6 +1057,7 @@ public class MainActivity extends Activity {
         info.addView(bar, barLp);
         row.addView(info, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) info.getLayoutParams()).weight = 1;
+        row.setContentDescription(bookDescription(b));
         row.setOnClickListener(v -> openBook(b));
         row.setOnLongClickListener(v -> { bookMenu(b); return true; });
         LinearLayout.LayoutParams rp = lpMatch(); rp.bottomMargin = dp(10);
@@ -967,10 +1074,12 @@ public class MainActivity extends Activity {
         int w = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols - dp(12);
         cell.addView(coverView(b, t, w / Math.max(1, dp(1)), (int) (w * 1.42f) / Math.max(1, dp(1))));
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 13, t.text, true);
-        title.setMaxLines(2); title.setGravity(Gravity.CENTER);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END); title.setGravity(Gravity.CENTER);
         cell.addView(title);
         if (prefs.getBoolean("showRating", true) && b.rating > 0) cell.addView(tv(ratingStars(b), 11, t.accent, false));
         if (prefs.getBoolean("showProgress", true)) cell.addView(tv(Math.round(b.progress * 100) + "%", 12, t.accent, true));
+        cell.setContentDescription(bookDescription(b));
         cell.setOnClickListener(v -> openBook(b));
         cell.setOnLongClickListener(v -> { bookMenu(b); return true; });
         GridLayout.LayoutParams gp = new GridLayout.LayoutParams();
@@ -1036,7 +1145,8 @@ public class MainActivity extends Activity {
             cell.setPadding(dp(8), dp(8), dp(8), dp(8));
             cell.addView(coverView(b, t, coverW, (int) (coverW * 1.42f)));
             TextView tt = tv(b.title, 13, t.text, true);
-            tt.setMaxLines(2); tt.setGravity(Gravity.CENTER);
+            tt.setMaxLines(2); tt.setEllipsize(TextUtils.TruncateAt.END);
+            tt.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams tp = lp(dp(coverW + 8), LinearLayout.LayoutParams.WRAP_CONTENT);
             tp.topMargin = dp(6);
             cell.addView(tt, tp);
@@ -1047,6 +1157,7 @@ public class MainActivity extends Activity {
             }
             if (prefs.getBoolean("showProgress", true))
                 cell.addView(tv(b.finished ? "✓ Terminado" : Math.round(b.progress * 100) + "%", 12, t.accent, true));
+            cell.setContentDescription(bookDescription(b));
             cell.setOnClickListener(v -> openBook(b));
             cell.setOnLongClickListener(v -> { bookMenu(b); return true; });
             LinearLayout.LayoutParams cp = lpWrap(); cp.rightMargin = dp(10);
@@ -1088,6 +1199,7 @@ public class MainActivity extends Activity {
         info.addView(tv(meta, 12, t.muted, false));
         row.addView(info, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) info.getLayoutParams()).weight = 1;
+        row.setContentDescription(bookDescription(b));
         row.setOnClickListener(v -> openBook(b));
         row.setOnLongClickListener(v -> { bookMenu(b); return true; });
         LinearLayout.LayoutParams rp = lpMatch(); rp.bottomMargin = dp(7);
@@ -1232,14 +1344,18 @@ public class MainActivity extends Activity {
         return (min / 60) + " h " + (min % 60) + " min";
     }
 
+    private void removeBookExtras(Book b) {
+        for (Bookmark m : bookmarks) if (m.bookId.equals(b.id)) bookmarks.remove(m);
+        for (Highlight h : highlights) if (h.bookId.equals(b.id)) highlights.remove(h);
+    }
+
     private void confirmDelete(Book b) {
         new AlertDialog.Builder(this).setTitle("Eliminar libro")
                 .setMessage("¿Eliminar «" + b.title + "» de la biblioteca? Se borra la copia guardada en la app y sus marcadores. El archivo original de tu teléfono no se toca.")
                 .setPositiveButton("Eliminar", (d, i) -> {
                     if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
                     if (!b.coverName.isEmpty()) new File(coversDir(), b.coverName).delete();
-                    bookmarks.removeIf(m -> m.bookId.equals(b.id));
-                    highlights.removeIf(h -> h.bookId.equals(b.id));
+                    removeBookExtras(b);
                     books.remove(b);
                     saveData(); showLibrary();
                     toast("Libro eliminado");
@@ -1500,6 +1616,7 @@ public class MainActivity extends Activity {
         box.addView(m3Head, mh);
         box.addView(tv("Interfaz Material 3 expresiva: botones píldora, tarjetas más redondeadas y ripple. El modo E-Ink pone todo en blanco y negro, portadas en gris y bordes nítidos, como tinta electrónica.", 13, t.muted, false));
         CheckBox einkCheck = new CheckBox(this);
+        einkCheck.setMinHeight(dp(48));
         einkCheck.setText("🖤 Modo E-Ink (blanco y negro)");
         einkCheck.setTextColor(t.text);
         einkCheck.setChecked(eink());
@@ -1595,6 +1712,7 @@ public class MainActivity extends Activity {
     }
     private void addOptionCheck(LinearLayout box, Theme t, String label, String key, boolean def) {
         CheckBox c = new CheckBox(this);
+        c.setMinHeight(dp(48));
         c.setText(label); c.setTextColor(t.text);
         c.setChecked(prefs.getBoolean(key, def));
         c.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean(key, checked).apply());
@@ -1925,7 +2043,7 @@ public class MainActivity extends Activity {
     }
 
     private void about() {
-        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.4.0")
+        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.4.1")
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
                         + "Lee EPUB, PDF, TXT, CBZ/CBR (RAR5), DOCX, ODT, RTF y MOBI sin conexión, con biblioteca Material 3, modo E-Ink, OPDS, WebDAV, perfiles y ajustes por libro, privados con PIN, vocabulario, temas, "
                         + "marcadores, búsqueda en todos los libros y lectura en voz alta con controles MediaSession.\n\n"
@@ -2466,8 +2584,14 @@ public class MainActivity extends Activity {
 
     // ---------- Lector ----------
     private void openBook(Book b) {
+        if (openingBook) { toast("Ya se está abriendo un libro, espera un momento…"); return; }
         File f = bookFile(b);
-        if (!f.exists()) { toast("El archivo de este libro ya no está en la app"); return; }
+        if (!f.exists()) {
+            toast("El archivo de este libro ya no está en la app. "
+                    + "Si lo escaneaste, revisa que siga en su carpeta; si no, impórtalo de nuevo.");
+            return;
+        }
+        openingBook = true;
         toast("Abriendo «" + b.title + "»…");
         new Thread(() -> {
             try {
@@ -2494,6 +2618,12 @@ public class MainActivity extends Activity {
                 final List<String> titlesF = titles, textsF = texts, imgsF = imgs, htmlsF = htmls, hrefsF = hrefs;
                 final int totalF = total;
                 handler.post(() -> {
+                    openingBook = false;
+                    if (totalF == 0) {
+                        toast("Este libro no tiene páginas ni capítulos legibles. "
+                                + "Puede estar dañado o protegido (DRM); AZW3 y DjVu no están soportados.");
+                        return;
+                    }
                     current = b;
                     chapterTitles = titlesF; chapterTexts = textsF; cbzEntries = imgsF;
                     chapterHtmls = htmlsF; chapterHrefs = hrefsF;
@@ -2503,8 +2633,10 @@ public class MainActivity extends Activity {
                             pdfFd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
                             pdf = new PdfRenderer(pdfFd);
                             b.totalUnits = pdf.getPageCount();
+                            if (b.totalUnits <= 0) throw new Exception("PDF sin páginas");
                         } catch (Exception e) {
                             toast("No se pudo abrir el PDF: " + e.getMessage());
+                            closePdf();
                             current = null;
                             return;
                         }
@@ -2520,7 +2652,10 @@ public class MainActivity extends Activity {
                     showReader();
                 });
             } catch (Exception e) {
-                handler.post(() -> toast("No se pudo abrir: " + e.getMessage()));
+                handler.post(() -> {
+                    openingBook = false;
+                    toast("No se pudo abrir: " + (e.getMessage() == null ? "archivo no legible" : e.getMessage()));
+                });
             }
         }).start();
     }
@@ -2553,6 +2688,14 @@ public class MainActivity extends Activity {
         closePdf();
         saveData();
         showLibrary();
+    }
+
+    // Guardado del lector con espera: pasar páginas rápido ya no escribe
+    // los tres JSON ni refresca el widget en cada toque.
+    private final Runnable pendingReaderSave = () -> { saveReaderPosition(); saveData(); };
+    private void scheduleReaderSave() {
+        handler.removeCallbacks(pendingReaderSave);
+        handler.postDelayed(pendingReaderSave, 700);
     }
 
     private void saveReaderPosition() {
@@ -2592,21 +2735,26 @@ public class MainActivity extends Activity {
         top.setBackgroundColor(t.surface);
         top.setPadding(dp(8), dp(6), dp(8), dp(6));
         Button back = btn("←", t.surface, t.text);
+        back.setContentDescription("Volver a la biblioteca");
         back.setOnClickListener(v -> exitReader());
         top.addView(back, lpWrap());
         readerTitle = tv(current.title, 15, t.text, true);
         readerTitle.setMaxLines(1);
+        readerTitle.setEllipsize(TextUtils.TruncateAt.END);
         readerTitle.setPadding(dp(8), 0, dp(8), 0);
         top.addView(readerTitle, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) readerTitle.getLayoutParams()).weight = 1;
         Button fav = btn(current.favorite ? "★" : "☆", t.surface, t.accent);
+        fav.setContentDescription(current.favorite ? "Quitar de favoritos" : "Agregar a favoritos");
         fav.setOnClickListener(v -> {
             current.favorite = !current.favorite;
             fav.setText(current.favorite ? "★" : "☆");
+            fav.setContentDescription(current.favorite ? "Quitar de favoritos" : "Agregar a favoritos");
             saveData();
         });
         top.addView(fav, lpWrap());
         Button more = btn("⋮", t.surface, t.text);
+        more.setContentDescription("Más opciones del lector");
         more.setOnClickListener(v -> readerMenu(v));
         top.addView(more, lpWrap());
         readerTopBar = top;
@@ -2644,9 +2792,12 @@ public class MainActivity extends Activity {
         progRow.setOrientation(LinearLayout.HORIZONTAL);
         progRow.setGravity(Gravity.CENTER_VERTICAL);
         Button prev = btn("◀", t.surface, t.text);
+        prev.setContentDescription(isPageFormat(current) ? "Página anterior" : "Pantalla o capítulo anterior");
         prev.setOnClickListener(v -> stepUnit(rtl && isPageFormat(current) ? 1 : -1));
         progRow.addView(prev, lpWrap());
         progressSeek = new SeekBar(this);
+        progressSeek.setContentDescription(isPageFormat(current)
+                ? "Ir a una página" : "Ir a un capítulo");
         progressSeek.setMax(Math.max(1, current.totalUnits - 1));
         progressSeek.setProgress(unit);
         progressSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -2659,6 +2810,7 @@ public class MainActivity extends Activity {
         progRow.addView(progressSeek, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
         ((LinearLayout.LayoutParams) progressSeek.getLayoutParams()).weight = 1;
         Button next = btn("▶", t.surface, t.text);
+        next.setContentDescription(isPageFormat(current) ? "Página siguiente" : "Pantalla o capítulo siguiente");
         next.setOnClickListener(v -> stepUnit(rtl && isPageFormat(current) ? -1 : 1));
         progRow.addView(next, lpWrap());
         bottom.addView(progRow, lpMatch());
@@ -2678,9 +2830,19 @@ public class MainActivity extends Activity {
         String[][] toolDefs = isPageFormat(current)
                 ? new String[][]{{"🔖", "bm"}, {"Aa", "aa"}, {"⛶", "fs"}, {"⇄", "rtl"}}
                 : new String[][]{{"☰", "toc"}, {"🔖", "bm"}, {"🖍", "hl"}, {"🔊", "tts"}, {"🔍", "search"}, {"Aa", "aa"}};
+        java.util.Map<String, String> toolLabels = new java.util.HashMap<>();
+        toolLabels.put("toc", "Índice de capítulos");
+        toolLabels.put("bm", "Marcadores");
+        toolLabels.put("hl", "Subrayar selección");
+        toolLabels.put("tts", "Leer en voz alta");
+        toolLabels.put("search", "Buscar en el libro");
+        toolLabels.put("aa", "Ajustes de lectura: letra, tema y perfiles");
+        toolLabels.put("fs", "Pantalla completa");
+        toolLabels.put("rtl", "Sentido de lectura manga");
         for (String[] def : toolDefs) {
             Button tb = btn(def[0], t.surface, t.text);
             tb.setTextSize(17);
+            tb.setContentDescription(toolLabels.get(def[1]));
             final String action = def[1];
             tb.setOnClickListener(v -> readerTool(action));
             LinearLayout.LayoutParams tp = lp(0, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -2864,6 +3026,7 @@ public class MainActivity extends Activity {
     }
 
     private void stepUnit(int delta) {
+        if (current == null) return;
         if (!isPageFormat(current) && delta != 0 && readerScroll != null) {
             // Primero avanza por pantallas dentro del capítulo, como pasar página.
             int max = readerText.getHeight() - readerScroll.getHeight();
@@ -2871,12 +3034,12 @@ public class MainActivity extends Activity {
             int step = (int) (readerScroll.getHeight() * 0.88);
             if (delta > 0 && y < max - dp(10)) {
                 readerScroll.smoothScrollTo(0, Math.min(max, y + step));
-                handler.postDelayed(this::saveReaderPosition, 450);
+                scheduleReaderSave();
                 return;
             }
             if (delta < 0 && y > dp(10)) {
                 readerScroll.smoothScrollTo(0, Math.max(0, y - step));
-                handler.postDelayed(this::saveReaderPosition, 450);
+                scheduleReaderSave();
                 return;
             }
         }
@@ -2884,7 +3047,7 @@ public class MainActivity extends Activity {
     }
 
     private void goToUnit(int target, double ratio) {
-        if (current == null) return;
+        if (current == null || current.totalUnits <= 0) return;
         int clamped = Math.max(0, Math.min(target, current.totalUnits - 1));
         if (clamped == unit && target != unit) {
             toast(target < 0 ? "Ya estás al inicio" : "Ya estás al final 🎉");
@@ -2952,13 +3115,14 @@ public class MainActivity extends Activity {
                 readerScroll.scrollTo(0, max > 0 ? (int) (max * ratio) : 0);
             });
         }
-        if (isPageFormat(current)) { saveReaderPosition(); saveData(); }
-        else handler.postDelayed(() -> { saveReaderPosition(); saveData(); }, 700);
+        scheduleReaderSave();
     }
 
     private void renderPage() {
         final Book b = current;
         final int page = unit;
+        if (b == null || page < 0) return;
+        if ((b.format.equals("CBZ") || b.format.equals("CBR")) && page >= cbzEntries.size()) return;
         new Thread(() -> {
             Bitmap bmp = null;
             try {
@@ -3257,6 +3421,7 @@ public class MainActivity extends Activity {
         profileBtn.setOnClickListener(v -> pickReadingProfile(true));
         box.addView(profileBtn, optionLp());
         CheckBox perBook = new CheckBox(this);
+        perBook.setMinHeight(dp(48));
         perBook.setText("📌 Ajustes solo para este libro (tema, letra, fondo, PDF/cómic)");
         perBook.setTextColor(t.text);
         perBook.setChecked(perBookOn());
@@ -3322,6 +3487,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams fp = lpMatch(); fp.topMargin = dp(14);
         box.addView(famBtn, fp);
         CheckBox bold = new CheckBox(this);
+        bold.setMinHeight(dp(48));
         bold.setText("Texto en negrita");
         bold.setTextColor(t.text);
         bold.setChecked(rBool("boldText", false));
@@ -3344,6 +3510,8 @@ public class MainActivity extends Activity {
         box.addView(accentBtn, optionLp());
 
         CheckBox keep = new CheckBox(this);
+
+        keep.setMinHeight(dp(48));
         keep.setText("Mantener pantalla encendida al leer");
         keep.setTextColor(t.text);
         keep.setChecked(prefs.getBoolean("keepScreen", false));
@@ -3354,6 +3522,8 @@ public class MainActivity extends Activity {
         box.addView(keep, lpMatch());
 
         CheckBox fs = new CheckBox(this);
+
+        fs.setMinHeight(dp(48));
         fs.setText("Pantalla completa en el lector");
         fs.setTextColor(t.text);
         fs.setChecked(prefs.getBoolean("fullscreen", false));
@@ -3366,12 +3536,14 @@ public class MainActivity extends Activity {
         addSettingSeek(box, t, "Brillo propio (0 = del teléfono)", 0, 100, rInt("brightness", 0), "brightness", "%");
         addSettingSeek(box, t, "Meta diaria de lectura", 5, 180, prefs.getInt("dailyGoalMin", 20), "dailyGoalMin", " min");
         CheckBox vol = new CheckBox(this);
+        vol.setMinHeight(dp(48));
         vol.setText("Pasar página con botones de volumen");
         vol.setTextColor(t.text);
         vol.setChecked(prefs.getBoolean("volumeKeys", false));
         vol.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("volumeKeys", checked).apply());
         box.addView(vol, lpMatch());
         CheckBox night = new CheckBox(this);
+        night.setMinHeight(dp(48));
         night.setText("Modo noche automático (19:00–07:00)");
         night.setTextColor(t.text);
         night.setChecked(prefs.getBoolean("autoNight", false));
@@ -3403,6 +3575,7 @@ public class MainActivity extends Activity {
         box.addView(fontBtn, optionLp());
         addSettingSeek(box, t, "Filtro cálido nocturno", 0, 40, rInt("warmFilter", 0), "warmFilter", "%");
         CheckBox tap = new CheckBox(this);
+        tap.setMinHeight(dp(48));
         tap.setText("Tocar lados para pasar página, centro para barras");
         tap.setTextColor(t.text);
         tap.setChecked(prefs.getBoolean("tapZones", true));
@@ -3436,12 +3609,14 @@ public class MainActivity extends Activity {
         addSettingSeek(box, t, "Tu velocidad de lectura", 80, 450, prefs.getInt("wordsPerMinute", 200), "wordsPerMinute", " palabras/min");
         addSettingSeek(box, t, "Recordatorio de descanso visual (0 = no)", 0, 60, prefs.getInt("breakReminderMin", 0), "breakReminderMin", " min");
         CheckBox focus = new CheckBox(this);
+        focus.setMinHeight(dp(48));
         focus.setText("Modo enfoque (barras ocultas al abrir)");
         focus.setTextColor(t.text);
         focus.setChecked(rBool("focusMode", false));
         focus.setOnCheckedChangeListener((v, checked) -> putRBool("focusMode", checked));
         box.addView(focus, lpMatch());
         CheckBox hyph = new CheckBox(this);
+        hyph.setMinHeight(dp(48));
         hyph.setText("Separación de sílabas (guiones)");
         hyph.setTextColor(t.text);
         hyph.setChecked(rBool("hyphenation", true));
@@ -3450,18 +3625,21 @@ public class MainActivity extends Activity {
         });
         box.addView(hyph, lpMatch());
         CheckBox invert = new CheckBox(this);
+        invert.setMinHeight(dp(48));
         invert.setText("PDF/cómic: invertir colores (noche)");
         invert.setTextColor(t.text);
         invert.setChecked(rBool("pageInvert", false));
         invert.setOnCheckedChangeListener((v, checked) -> putRBool("pageInvert", checked));
         box.addView(invert, lpMatch());
         CheckBox crop = new CheckBox(this);
+        crop.setMinHeight(dp(48));
         crop.setText("PDF/cómic: recortar márgenes");
         crop.setTextColor(t.text);
         crop.setChecked(rBool("pageCrop", false));
         crop.setOnCheckedChangeListener((v, checked) -> putRBool("pageCrop", checked));
         box.addView(crop, lpMatch());
         CheckBox dbl = new CheckBox(this);
+        dbl.setMinHeight(dp(48));
         dbl.setText("Manga/cómic: doble página en CBZ/CBR");
         dbl.setTextColor(t.text);
         dbl.setChecked(rBool("doublePage", false));
@@ -3529,6 +3707,10 @@ public class MainActivity extends Activity {
     }
 
     // ---------- Voz (TTS) con centro MediaSession ----------
+    private void ensureTts() {
+        if (tts == null) initTts();
+    }
+
     private void initTts() {
         mediaSession = new MediaSession(this, "TuLibroFlowTTS");
         mediaSession.setCallback(new MediaSession.Callback() {
@@ -3622,6 +3804,7 @@ public class MainActivity extends Activity {
         updateTtsCenter(false);
     }
     private void resumeTts() {
+        ensureTts();
         if (ttsChunks.isEmpty()) { speakChapter(); return; }
         ttsPlaying = true;
         speakTtsChunk();
@@ -3645,22 +3828,25 @@ public class MainActivity extends Activity {
     };
 
     private void ttsDialog() {
+        ensureTts();
         Theme t = theme();
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(14), dp(22), dp(14));
         ttsStatus = tv(ttsReady
                 ? (ttsPlaying ? "▶ Leyendo…" : "Centro de voz listo. Te leo el capítulo actual y sigo con el siguiente.")
-                : "La voz del teléfono todavía no está lista. Revisa Ajustes → Accesibilidad → Texto a voz.",
+                : "Preparando la voz del teléfono… si tarda, revisa Ajustes → Accesibilidad → Texto a voz.",
                 15, t.text, false);
         box.addView(ttsStatus);
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.setGravity(Gravity.CENTER);
-        String[][] defs = {{"⏮", "prev"}, {"▶", "play"}, {"⏸", "pause"}, {"⏭", "next"}, {"⏹", "stop"}};
+        String[][] defs = {{"⏮", "prev", "Parte anterior"}, {"▶", "play", "Leer"},
+                {"⏸", "pause", "Pausar voz"}, {"⏭", "next", "Parte siguiente"}, {"⏹", "stop", "Detener voz"}};
         for (String[] def : defs) {
             Button cb = btn(def[0], t.accent, t.onAccent);
             cb.setTextSize(18);
+            cb.setContentDescription(def[2]);
             final String action = def[1];
             cb.setOnClickListener(v -> {
                 switch (action) {
@@ -3714,6 +3900,8 @@ public class MainActivity extends Activity {
         box.addView(pitch, lpMatch());
 
         CheckBox autoNext = new CheckBox(this);
+
+        autoNext.setMinHeight(dp(48));
         autoNext.setText("Seguir con el siguiente capítulo");
         autoNext.setTextColor(t.text);
         autoNext.setChecked(prefs.getBoolean("ttsAutoNext", true));
@@ -3749,8 +3937,9 @@ public class MainActivity extends Activity {
                 .show();
     }
     private void pickTtsVoice() {
+        ensureTts();
         if (!ttsReady || tts.getVoices() == null || tts.getVoices().isEmpty()) {
-            toast("No hay voces disponibles en el motor TTS");
+            toast("La voz aún se está preparando; espera unos segundos y toca de nuevo");
             return;
         }
         List<Voice> voices = new ArrayList<>(tts.getVoices());
@@ -3800,7 +3989,11 @@ public class MainActivity extends Activity {
     }
 
     private void speakChapter() {
-        if (!ttsReady) { toast("La voz aún no está lista"); return; }
+        ensureTts();
+        if (!ttsReady) {
+            toast("Preparando la voz del teléfono… toca «Leer capítulo» de nuevo en unos segundos");
+            return;
+        }
         if (unit >= chapterTexts.size()) return;
         String text = applyTtsPronunciations(chapterTexts.get(unit));
         ttsChunks.clear();
@@ -4314,8 +4507,7 @@ public class MainActivity extends Activity {
                     for (Book b : dups) {
                         if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
                         if (!b.coverName.isEmpty()) new File(coversDir(), b.coverName).delete();
-                        bookmarks.removeIf(m -> m.bookId.equals(b.id));
-                        highlights.removeIf(h -> h.bookId.equals(b.id));
+                        removeBookExtras(b);
                         books.remove(b);
                     }
                     saveData(); showLibrary(); toast("✓ Duplicados eliminados");
