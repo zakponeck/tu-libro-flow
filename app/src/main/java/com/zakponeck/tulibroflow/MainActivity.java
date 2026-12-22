@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.view.ContextThemeWrapper;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -91,6 +92,7 @@ import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.Normalizer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -110,6 +112,8 @@ import java.util.zip.ZipOutputStream;
 import java.util.Calendar;
 import java.util.HashSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Tu Libro Flow — lector propio de Brandon (zakponeck).
@@ -257,6 +261,8 @@ public class MainActivity extends Activity {
         @Override protected int sizeOf(String key, Bitmap bmp) { return bmp.getByteCount(); }
     };
     private Book coverTarget;
+    // Portadas fuera del hilo principal: máximo 4 decodificaciones a la vez.
+    private final ExecutorService coverExecutor = Executors.newFixedThreadPool(4);
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private String filter = "Todos";
@@ -464,6 +470,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         handler.removeCallbacks(readerStatusTick);
+        coverExecutor.shutdownNow();
         stopAutoScroll();
         stopTtsCenter();
         if (mediaSession != null) { mediaSession.setActive(false); mediaSession.release(); }
@@ -615,6 +622,7 @@ public class MainActivity extends Activity {
     private TextView tv(String s, float sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+        t.setLineSpacing(dp(2), 1.12f);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
@@ -625,12 +633,64 @@ public class MainActivity extends Activity {
         b.setBackground(rounded(bg, 20));
         b.setPadding(dp(16), dp(10), dp(16), dp(10));
         b.setMinHeight(dp(48));
+        b.setMinWidth(dp(48));
+        b.setMaxLines(2);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setGravity(Gravity.CENTER);
+        b.setLineSpacing(dp(1), 1.08f);
         b.setTextSize(15);
         if (!eink()) {
             int ripple = Color.argb(48, Color.red(fg), Color.green(fg), Color.blue(fg));
             b.setForeground(new RippleDrawable(ColorStateList.valueOf(ripple), null, rounded(bg, 20)));
         }
         return b;
+    }
+
+    private boolean darkTheme(Theme t) {
+        return (0.299 * Color.red(t.bg) + 0.587 * Color.green(t.bg) + 0.114 * Color.blue(t.bg)) <= 150;
+    }
+    private int dialogThemeRes() {
+        if (prefs == null) return R.style.DialogLight;
+        if (eink()) return R.style.DialogEink;
+        return darkTheme(theme()) ? R.style.DialogDark : R.style.DialogLight;
+    }
+    private EditText input() {
+        Theme t = theme();
+        EditText e = new EditText(this);
+        e.setTextColor(t.text);
+        e.setHintTextColor(t.muted);
+        e.setTextSize(16);
+        e.setLineSpacing(dp(2), 1.12f);
+        e.setMinHeight(dp(52));
+        e.setPadding(dp(14), dp(12), dp(14), dp(12));
+        e.setBackground(rounded(t.surface, 12));
+        return e;
+    }
+    private CheckBox check() {
+        Theme t = theme();
+        CheckBox c = new CheckBox(this);
+        c.setTextColor(t.text);
+        c.setTextSize(15);
+        c.setLineSpacing(dp(2), 1.12f);
+        c.setMinHeight(dp(48));
+        c.setPadding(dp(8), dp(8), dp(8), dp(8));
+        return c;
+    }
+    private SeekBar seek() {
+        SeekBar s = new SeekBar(this);
+        s.setMinHeight(dp(48));
+        s.setPadding(dp(16), dp(12), dp(16), dp(12));
+        return s;
+    }
+    private String norm(String value) {
+        if (value == null) return "";
+        return Normalizer.normalize(value, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
+    }
+    private int gridColumns() {
+        int cols = Math.max(2, Math.min(4, prefs.getInt("gridCols", 3)));
+        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        return landscape ? Math.min(6, cols + 2) : cols;
     }
 
     private LinearLayout.LayoutParams lp(int w, int h) { return new LinearLayout.LayoutParams(w, h); }
@@ -767,7 +827,7 @@ public class MainActivity extends Activity {
             root.addView(scanCard, scp);
         }
 
-        EditText search = new EditText(this);
+        EditText search = input();
         search.setHint("Buscar por título o autor…");
         search.setText(query);
         search.setTextColor(t.text); search.setHintTextColor(t.muted);
@@ -859,7 +919,7 @@ public class MainActivity extends Activity {
 
     private List<Book> visibleBooks() {
         List<Book> out = new ArrayList<>();
-        String q = query.trim().toLowerCase(Locale.ROOT);
+        String q = norm(query.trim());
         for (Book b : books) {
             if (b.hidden && !(privateUnlocked && filter.equals("🔒 Privados"))) continue;
             if (filter.equals("🔒 Privados") && !b.hidden) continue;
@@ -874,10 +934,11 @@ public class MainActivity extends Activity {
                     || filter.equals("DOCX") || filter.equals("MOBI"))
                     && !b.format.equals(filter)) continue;
             if (filter.startsWith("📁 ") && !b.collection.equals(filter.substring(3))) continue;
-            if (!q.isEmpty() && !(b.title.toLowerCase(Locale.ROOT).contains(q)
-                    || b.author.toLowerCase(Locale.ROOT).contains(q)
-                    || b.collection.toLowerCase(Locale.ROOT).contains(q)
-                    || b.tags.toLowerCase(Locale.ROOT).contains(q))) continue;
+            if (!q.isEmpty() && !(norm(b.title).contains(q)
+                    || norm(b.author).contains(q)
+                    || norm(b.collection).contains(q)
+                    || norm(b.tags).contains(q)
+                    || norm(b.series).contains(q))) continue;
             out.add(b);
         }
         Comparator<Book> cmp;
@@ -942,12 +1003,12 @@ public class MainActivity extends Activity {
             }
             list.addView(tv("📚 Todos tus libros", 19, t.text, true));
             GridLayout grid = new GridLayout(this);
-            grid.setColumnCount(Math.max(2, Math.min(4, prefs.getInt("gridCols", 3))));
+            grid.setColumnCount(gridColumns());
             for (Book b : vis) grid.addView(bookGridCell(b, t));
             list.addView(grid, lpMatch());
         } else if (style == 1) {
             GridLayout grid = new GridLayout(this);
-            grid.setColumnCount(Math.max(2, Math.min(4, prefs.getInt("gridCols", 3))));
+            grid.setColumnCount(gridColumns());
             for (Book b : vis) grid.addView(bookGridCell(b, t));
             list.addView(grid, lpMatch());
         } else if (style == 3) {
@@ -960,44 +1021,47 @@ public class MainActivity extends Activity {
     private View coverView(Book b, Theme t, int wDp, int hDp) {
         FrameLayout frame = new FrameLayout(this);
         frame.setLayoutParams(lp(dp(wDp), dp(hDp)));
-        Bitmap bmp = null;
+        frame.setContentDescription("Portada de " + b.title);
+        int[] palette = eink() ? new int[]{0xFF000000, 0xFF333333, 0xFF555555}
+                : new int[]{0xFFEA580C, 0xFF7C3AED, 0xFF0E7490, 0xFFB91C1C, 0xFF15803D, 0xFFB45309};
+        int color = palette[Math.abs(b.title.hashCode()) % palette.length];
+        TextView placeholder = tv((b.title.isEmpty() ? "📖" : b.title.substring(0, 1).toUpperCase(Locale.ROOT))
+                + "\n" + (b.author.isEmpty() ? b.format : b.author),
+                wDp < 55 ? 15 : wDp < 85 ? 20 : 26, Color.WHITE, true);
+        placeholder.setGravity(Gravity.CENTER);
+        placeholder.setMaxLines(3);
+        placeholder.setEllipsize(TextUtils.TruncateAt.END);
+        placeholder.setPadding(dp(6), dp(6), dp(6), dp(6));
+        GradientDrawable grad = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{color, eink() ? 0xFF000000 : 0xFF1F2937});
+        grad.setCornerRadius(dp(10));
+        if (eink()) grad.setStroke(Math.max(1, dp(1)), Color.BLACK);
+        placeholder.setBackground(grad);
+        frame.addView(placeholder, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         if (b.coverName != null && !b.coverName.isEmpty()) {
             File cf = new File(coversDir(), b.coverName);
             if (cf.exists()) {
-                // Caché de portadas: desplazar/buscar ya no re-decodifica
-                // cada imagen desde disco en el hilo de la pantalla.
                 String key = cf.getAbsolutePath() + "|" + cf.lastModified() + "|" + wDp + "x" + hDp;
-                bmp = coverCache.get(key);
-                if (bmp == null) {
-                    bmp = decodeSampled(cf, dp(wDp) * 2, dp(hDp) * 2);
-                    if (bmp != null) coverCache.put(key, bmp);
+                frame.setTag(key);
+                Bitmap cached = coverCache.get(key);
+                if (cached != null) {
+                    addCoverBitmap(frame, placeholder, cached, t);
+                } else {
+                    // Decodificar fuera de pantalla: buscar/desplazar una
+                    // biblioteca grande ya no se congela por cada portada.
+                    coverExecutor.execute(() -> {
+                        Bitmap bmp = decodeSampled(cf, dp(wDp) * 2, dp(hDp) * 2);
+                        if (bmp == null) return;
+                        coverCache.put(key, bmp);
+                        handler.post(() -> {
+                            if (key.equals(frame.getTag()) && frame.isAttachedToWindow())
+                                addCoverBitmap(frame, placeholder, bmp, t);
+                        });
+                    });
                 }
             }
-        }
-        if (bmp != null) {
-            ImageView iv = new ImageView(this);
-            iv.setImageBitmap(bmp);
-            if (eink()) {
-                ColorMatrix cm = new ColorMatrix(); cm.setSaturation(0);
-                iv.setColorFilter(new ColorMatrixColorFilter(cm));
-            }
-            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setBackground(rounded(t.surface, 10));
-            frame.addView(iv, new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        } else {
-            int[] palette = eink() ? new int[]{0xFF000000, 0xFF333333, 0xFF555555} : new int[]{0xFFEA580C, 0xFF7C3AED, 0xFF0E7490, 0xFFB91C1C, 0xFF15803D, 0xFFB45309};
-            int color = palette[Math.abs(b.title.hashCode()) % palette.length];
-            TextView ph = tv((b.title.isEmpty() ? "📖" : b.title.substring(0, 1).toUpperCase(Locale.ROOT))
-                    + "\n" + (b.author.isEmpty() ? b.format : b.author), 30, Color.WHITE, true);
-            ph.setGravity(Gravity.CENTER);
-            ph.setPadding(dp(6), dp(6), dp(6), dp(6));
-            GradientDrawable grad = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                    new int[]{color, 0xFF1F2937});
-            grad.setCornerRadius(dp(10));
-            ph.setBackground(grad);
-            frame.addView(ph, new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
         if (!prefs.getBoolean("showFormat", true)) return frame;
         TextView badge = tv(b.format, 10, Color.WHITE, true);
@@ -1009,6 +1073,21 @@ public class MainActivity extends Activity {
         bp.leftMargin = dp(4); bp.bottomMargin = dp(4);
         frame.addView(badge, bp);
         return frame;
+    }
+
+    private void addCoverBitmap(FrameLayout frame, View placeholder, Bitmap bmp, Theme t) {
+        ImageView iv = new ImageView(this);
+        iv.setImageBitmap(bmp);
+        iv.setContentDescription(frame.getContentDescription());
+        if (eink()) {
+            ColorMatrix cm = new ColorMatrix(); cm.setSaturation(0);
+            iv.setColorFilter(new ColorMatrixColorFilter(cm));
+        }
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        iv.setBackground(rounded(t.surface, 10));
+        frame.addView(iv, Math.min(1, frame.getChildCount()), new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        placeholder.setVisibility(View.GONE);
     }
 
     private String bookDescription(Book b) {
@@ -1070,7 +1149,7 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(6), dp(6), dp(6), dp(12));
-        int cols = Math.max(2, Math.min(4, prefs.getInt("gridCols", 3)));
+        int cols = gridColumns();
         int w = (getResources().getDisplayMetrics().widthPixels - dp(32)) / cols - dp(12);
         cell.addView(coverView(b, t, w / Math.max(1, dp(1)), (int) (w * 1.42f) / Math.max(1, dp(1))));
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 13, t.text, true);
@@ -1192,7 +1271,8 @@ public class MainActivity extends Activity {
         info.setOrientation(LinearLayout.VERTICAL);
         info.setPadding(dp(10), 0, 0, 0);
         TextView title = tv((b.favorite ? "★ " : "") + b.title, 15, t.text, true);
-        title.setMaxLines(1);
+        title.setMaxLines(2);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(title);
         String meta = (prefs.getBoolean("showAuthor", true) && !b.author.isEmpty() ? b.author + " · " : "")
                 + b.format + (prefs.getBoolean("showProgress", true) ? " · " + Math.round(b.progress * 100) + "%" : "");
@@ -1223,7 +1303,7 @@ public class MainActivity extends Activity {
                 "📁 Colección y etiquetas", "✏ Editar título, autor y serie", "🖼 Cambiar portada",
                 b.hidden ? "🔓 Quitar de privados" : "🔒 Ocultar en privados (PIN)",
                 "Reiniciar progreso", "Información", "Eliminar de la biblioteca"};
-        new AlertDialog.Builder(this).setTitle(b.title).setItems(opts, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle(b.title).setItems(opts, (d, i) -> {
             switch (i) {
                 case 0: openBook(b); break;
                 case 1: b.favorite = !b.favorite; saveData(); showLibrary(); break;
@@ -1247,12 +1327,12 @@ public class MainActivity extends Activity {
 
     private void pickRating(Book b) {
         String[] opts = {"Sin calificar", "★☆☆☆☆ 1", "★★☆☆☆ 2", "★★★☆☆ 3", "★★★★☆ 4", "★★★★★ 5"};
-        new AlertDialog.Builder(this).setTitle("⭐ Calificar «" + b.title + "»")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⭐ Calificar «" + b.title + "»")
                 .setItems(opts, (d, i) -> { b.rating = i; saveData(); showLibrary(); }).show();
     }
     private void pickStatus(Book b) {
         String[] opts = {"Sin estado", "Quiero leer", "Leyendo", "Pausado", "Terminado"};
-        new AlertDialog.Builder(this).setTitle("📌 Estado de lectura")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📌 Estado de lectura")
                 .setItems(opts, (d, i) -> {
                     b.status = i == 0 ? "" : opts[i];
                     b.finished = b.status.equals("Terminado");
@@ -1273,10 +1353,10 @@ public class MainActivity extends Activity {
     }
     private boolean hasPin() { return !prefs.getString("pinHash", "").isEmpty(); }
     private void pinDialog(String title, java.util.function.Consumer<String> onPin) {
-        EditText input = new EditText(this);
+        EditText input = input();
         input.setHint("PIN de 4 a 8 números");
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        new AlertDialog.Builder(this).setTitle(title).setView(input)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle(title).setView(input)
                 .setPositiveButton("Aceptar", (d, i) -> onPin.accept(input.getText().toString().trim()))
                 .setNegativeButton("Cancelar", null).show();
     }
@@ -1333,7 +1413,7 @@ public class MainActivity extends Activity {
                 + "\nTiempo de lectura: " + humanTime(b.readingMillis)
                 + "\nAgregado: " + df.format(new Date(b.added))
                 + (b.lastRead > 0 ? "\nÚltima lectura: " + df.format(new Date(b.lastRead)) : "");
-        new AlertDialog.Builder(this).setTitle("Información").setMessage(msg)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Información").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
@@ -1350,7 +1430,7 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDelete(Book b) {
-        new AlertDialog.Builder(this).setTitle("Eliminar libro")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Eliminar libro")
                 .setMessage("¿Eliminar «" + b.title + "» de la biblioteca? Se borra la copia guardada en la app y sus marcadores. El archivo original de tu teléfono no se toca.")
                 .setPositiveButton("Eliminar", (d, i) -> {
                     if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
@@ -1615,7 +1695,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams mh = lpMatch(); mh.topMargin = dp(20);
         box.addView(m3Head, mh);
         box.addView(tv("Interfaz Material 3 expresiva: botones píldora, tarjetas más redondeadas y ripple. El modo E-Ink pone todo en blanco y negro, portadas en gris y bordes nítidos, como tinta electrónica.", 13, t.muted, false));
-        CheckBox einkCheck = new CheckBox(this);
+        CheckBox einkCheck = check();
         einkCheck.setMinHeight(dp(48));
         einkCheck.setText("🖤 Modo E-Ink (blanco y negro)");
         einkCheck.setTextColor(t.text);
@@ -1681,7 +1761,7 @@ public class MainActivity extends Activity {
         pinBtn.setOnClickListener(v -> {
             if (!hasPin()) { setPin(null); return; }
             String[] opts = {"Cambiar PIN", "Bloquear privados ahora", "Quitar PIN"};
-            new AlertDialog.Builder(this).setTitle("🔒 Privados").setItems(opts, (d, i) -> {
+            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔒 Privados").setItems(opts, (d, i) -> {
                 if (i == 0) unlockPrivate(() -> setPin(null));
                 else if (i == 1) { privateUnlocked = false; if (filter.equals("🔒 Privados")) filter = "Todos"; toast("🔒 Privados bloqueados"); }
                 else unlockPrivate(() -> {
@@ -1703,7 +1783,7 @@ public class MainActivity extends Activity {
         importStyle.setOnClickListener(v -> importPersonalization());
         box.addView(importStyle, optionLp());
 
-        new AlertDialog.Builder(this).setTitle("⚙ Biblioteca y escaneo").setView(sv)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⚙ Biblioteca y escaneo").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> showLibrary()).show();
     }
 
@@ -1711,7 +1791,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = lpMatch(); p.topMargin = dp(10); return p;
     }
     private void addOptionCheck(LinearLayout box, Theme t, String label, String key, boolean def) {
-        CheckBox c = new CheckBox(this);
+        CheckBox c = check();
         c.setMinHeight(dp(48));
         c.setText(label); c.setTextColor(t.text);
         c.setChecked(prefs.getBoolean(key, def));
@@ -1730,7 +1810,7 @@ public class MainActivity extends Activity {
             "🎌 Manga / cómic — doble página y recorte",
             "☀ Día claro — Material 3 naranja"
         };
-        new AlertDialog.Builder(this).setTitle("🎛 Perfil de lectura"
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🎛 Perfil de lectura"
                         + (inReader && perBookOn() ? " (solo este libro)" : ""))
                 .setItems(opts, (d, i) -> applyReadingProfile(i, inReader)).show();
     }
@@ -1798,9 +1878,9 @@ public class MainActivity extends Activity {
         prefs.edit().putString("vocabJson", a.toString()).apply();
     }
     private void addVocabulary(String word, String context) {
-        EditText note = new EditText(this);
+        EditText note = input();
         note.setHint("Significado o nota tuya (opcional)");
-        new AlertDialog.Builder(this).setTitle("📝 Guardar «" + word + "»")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 Guardar «" + word + "»")
                 .setView(note)
                 .setPositiveButton("Guardar", (d, i) -> {
                     try {
@@ -1829,11 +1909,11 @@ public class MainActivity extends Activity {
             items[i] = "📝 " + (o == null ? "" : o.optString("word"))
                     + (o != null && !o.optString("note").isEmpty() ? " — " + o.optString("note") : "");
         }
-        new AlertDialog.Builder(this).setTitle("📝 Mi vocabulario (" + a.length() + ")")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 Mi vocabulario (" + a.length() + ")")
                 .setItems(items, (d, i) -> {
                     JSONObject o = a.optJSONObject(i);
                     if (o == null) return;
-                    new AlertDialog.Builder(this).setTitle("📝 " + o.optString("word"))
+                    new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 " + o.optString("word"))
                             .setMessage((o.optString("note").isEmpty() ? "" : o.optString("note") + "\n\n")
                                     + (o.optString("context").isEmpty() ? "" : "«" + o.optString("context") + "»\n")
                                     + o.optString("book"))
@@ -1889,10 +1969,10 @@ public class MainActivity extends Activity {
         } catch (Exception e) { toast("No se pudo exportar"); }
     }
     private void importPersonalization() {
-        EditText input = new EditText(this);
+        EditText input = input();
         input.setHint("Pega aquí el texto de personalización exportado");
         input.setMinLines(5);
-        new AlertDialog.Builder(this).setTitle("↙ Importar personalización").setView(input)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("↙ Importar personalización").setView(input)
                 .setPositiveButton("Importar", (d, i) -> {
                     try {
                         JSONObject root = new JSONObject(input.getText().toString());
@@ -1916,7 +1996,7 @@ public class MainActivity extends Activity {
     }
 
     private void libraryMenu(View anchor) {
-        PopupMenu pm = new PopupMenu(this, anchor);
+        PopupMenu pm = new PopupMenu(new ContextThemeWrapper(this, dialogThemeRes()), anchor);
         pm.getMenu().add("🔎 Escanear libros ahora");
         pm.getMenu().add("⚙ Biblioteca y escaneo");
         pm.getMenu().add("🎨 Tema: " + theme().name);
@@ -1968,7 +2048,7 @@ public class MainActivity extends Activity {
         String[] names = new String[THEMES.length];
         for (int i = 0; i < THEMES.length; i++)
             names[i] = (i == prefs.getInt("theme", 0) ? "✓ " : "") + THEMES[i].name;
-        new AlertDialog.Builder(this).setTitle("Tema de lectura").setItems(names, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tema de lectura").setItems(names, (d, i) -> {
             prefs.edit().putInt("theme", i).putBoolean("customTheme", false).putBoolean("einkMode", i == THEME_EINK).apply();
             after.run();
         }).show();
@@ -1976,7 +2056,7 @@ public class MainActivity extends Activity {
 
     private void pickSort() {
         String[] opts = {"Recientes primero", "Título A-Z", "Autor A-Z", "Mayor progreso", "Mayor tamaño", "Fecha agregado"};
-        new AlertDialog.Builder(this).setTitle("Ordenar por").setItems(opts, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Ordenar por").setItems(opts, (d, i) -> {
             sortMode = i;
             prefs.edit().putInt("sort", i).apply();
             showLibrary();
@@ -2038,12 +2118,12 @@ public class MainActivity extends Activity {
                 + " · Meta diaria: " + prefs.getInt("dailyGoalMin", 20) + " min"
                 + "\nEspacio usado por libros: " + humanSize(size)
                 + "\n\nÚltimos 7 días:" + week;
-        new AlertDialog.Builder(this).setTitle("📊 Estadísticas").setMessage(msg)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📊 Estadísticas").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
     private void about() {
-        new AlertDialog.Builder(this).setTitle("Tu Libro Flow v1.4.1")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tu Libro Flow v1.4.2")
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n\n"
                         + "Lee EPUB, PDF, TXT, CBZ/CBR (RAR5), DOCX, ODT, RTF y MOBI sin conexión, con biblioteca Material 3, modo E-Ink, OPDS, WebDAV, perfiles y ajustes por libro, privados con PIN, vocabulario, temas, "
                         + "marcadores, búsqueda en todos los libros y lectura en voz alta con controles MediaSession.\n\n"
@@ -2128,7 +2208,7 @@ public class MainActivity extends Activity {
                     showLibrary();
                     toast(okF > 0 ? "✓ " + okF + " libro(s) agregados a tu biblioteca" : "No se pudo importar");
                     if (!err.isEmpty())
-                        new AlertDialog.Builder(this).setTitle("Algunos no se pudieron importar")
+                        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Algunos no se pudieron importar")
                                 .setMessage(err.trim()).setPositiveButton("Cerrar", null).show();
                 }
             });
@@ -2739,7 +2819,7 @@ public class MainActivity extends Activity {
         back.setOnClickListener(v -> exitReader());
         top.addView(back, lpWrap());
         readerTitle = tv(current.title, 15, t.text, true);
-        readerTitle.setMaxLines(1);
+        readerTitle.setMaxLines(2);
         readerTitle.setEllipsize(TextUtils.TruncateAt.END);
         readerTitle.setPadding(dp(8), 0, dp(8), 0);
         top.addView(readerTitle, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -2795,7 +2875,7 @@ public class MainActivity extends Activity {
         prev.setContentDescription(isPageFormat(current) ? "Página anterior" : "Pantalla o capítulo anterior");
         prev.setOnClickListener(v -> stepUnit(rtl && isPageFormat(current) ? 1 : -1));
         progRow.addView(prev, lpWrap());
-        progressSeek = new SeekBar(this);
+        progressSeek = seek();
         progressSeek.setContentDescription(isPageFormat(current)
                 ? "Ir a una página" : "Ir a un capítulo");
         progressSeek.setMax(Math.max(1, current.totalUnits - 1));
@@ -3193,7 +3273,7 @@ public class MainActivity extends Activity {
     }
 
     private void readerMenu(View anchor) {
-        PopupMenu pm = new PopupMenu(this, anchor);
+        PopupMenu pm = new PopupMenu(new ContextThemeWrapper(this, dialogThemeRes()), anchor);
         if (!isPageFormat(current)) {
             pm.getMenu().add("☰ Capítulos");
             pm.getMenu().add("🔊 Leer en voz alta");
@@ -3243,7 +3323,7 @@ public class MainActivity extends Activity {
         String[] items = new String[chapterTitles.size()];
         for (int i = 0; i < items.length; i++)
             items[i] = (i == unit ? "▶ " : "") + (i + 1) + ". " + chapterTitles.get(i);
-        new AlertDialog.Builder(this).setTitle("Capítulos")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Capítulos")
                 .setItems(items, (d, i) -> goToUnit(i, 0)).show();
     }
 
@@ -3258,7 +3338,7 @@ public class MainActivity extends Activity {
             Bookmark m = mine.get(i);
             items[i + 1] = "🔖 " + m.label + (m.note.isEmpty() ? "" : " — " + m.note);
         }
-        new AlertDialog.Builder(this).setTitle("Marcadores")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Marcadores")
                 .setItems(items, (d, i) -> {
                     if (i == 0) addBookmark();
                     else bookmarkOptions(mine.get(i - 1));
@@ -3267,13 +3347,13 @@ public class MainActivity extends Activity {
 
     private void addBookmark() {
         saveReaderPosition();
-        EditText note = new EditText(this);
+        EditText note = input();
         note.setHint("Nota (opcional)");
         String label = isPageFormat(current)
                 ? "Página " + (unit + 1)
                 : "Cap. " + (unit + 1) + (unit < chapterTitles.size() ? " · " + chapterTitles.get(unit) : "")
                         + " (" + Math.round(current.unitRatio * 100) + "%)";
-        new AlertDialog.Builder(this).setTitle("🔖 " + label).setView(note)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔖 " + label).setView(note)
                 .setPositiveButton("Guardar", (d, i) -> {
                     Bookmark m = new Bookmark();
                     m.bookId = current.id; m.unit = unit; m.ratio = current.unitRatio;
@@ -3286,7 +3366,7 @@ public class MainActivity extends Activity {
     }
 
     private void bookmarkOptions(Bookmark m) {
-        new AlertDialog.Builder(this).setTitle("🔖 " + m.label)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔖 " + m.label)
                 .setMessage(m.note.isEmpty() ? "Sin nota" : m.note)
                 .setPositiveButton("Ir al marcador", (d, i) -> goToUnit(m.unit, m.ratio))
                 .setNeutralButton("Eliminar", (d, i) -> {
@@ -3306,7 +3386,7 @@ public class MainActivity extends Activity {
             for (Book b : books) if (b.id.equals(m.bookId)) title = b.title;
             items[i] = "🔖 " + title + " — " + m.label + (m.note.isEmpty() ? "" : " · " + m.note);
         }
-        new AlertDialog.Builder(this).setTitle("Todos los marcadores")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Todos los marcadores")
                 .setItems(items, (d, i) -> {
                     Bookmark m = all.get(i);
                     for (Book b : books) {
@@ -3322,9 +3402,9 @@ public class MainActivity extends Activity {
 
     // Búsqueda en el libro
     private void searchInBook() {
-        EditText q = new EditText(this);
+        EditText q = input();
         q.setHint("Palabra o frase…");
-        new AlertDialog.Builder(this).setTitle("🔍 Buscar en el libro").setView(q)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en el libro").setView(q)
                 .setPositiveButton("Buscar", (d, i) -> {
                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                     if (needle.isEmpty()) return;
@@ -3346,7 +3426,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (hits.isEmpty()) { toast("Sin resultados para «" + needle + "»"); return; }
-                    new AlertDialog.Builder(this)
+                    new AlertDialog.Builder(this, dialogThemeRes())
                             .setTitle(hits.size() + " resultado(s)")
                             .setItems(labels.toArray(new String[0]), (d2, which) -> {
                                 int[] hit = hits.get(which);
@@ -3420,7 +3500,7 @@ public class MainActivity extends Activity {
         Button profileBtn = btn("🎛 Perfil de lectura (Novela, Estudio, Noche…)", t.accent, t.onAccent);
         profileBtn.setOnClickListener(v -> pickReadingProfile(true));
         box.addView(profileBtn, optionLp());
-        CheckBox perBook = new CheckBox(this);
+        CheckBox perBook = check();
         perBook.setMinHeight(dp(48));
         perBook.setText("📌 Ajustes solo para este libro (tema, letra, fondo, PDF/cómic)");
         perBook.setTextColor(t.text);
@@ -3486,7 +3566,7 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams fp = lpMatch(); fp.topMargin = dp(14);
         box.addView(famBtn, fp);
-        CheckBox bold = new CheckBox(this);
+        CheckBox bold = check();
         bold.setMinHeight(dp(48));
         bold.setText("Texto en negrita");
         bold.setTextColor(t.text);
@@ -3509,7 +3589,7 @@ public class MainActivity extends Activity {
         });
         box.addView(accentBtn, optionLp());
 
-        CheckBox keep = new CheckBox(this);
+        CheckBox keep = check();
 
         keep.setMinHeight(dp(48));
         keep.setText("Mantener pantalla encendida al leer");
@@ -3521,7 +3601,7 @@ public class MainActivity extends Activity {
         });
         box.addView(keep, lpMatch());
 
-        CheckBox fs = new CheckBox(this);
+        CheckBox fs = check();
 
         fs.setMinHeight(dp(48));
         fs.setText("Pantalla completa en el lector");
@@ -3535,14 +3615,14 @@ public class MainActivity extends Activity {
 
         addSettingSeek(box, t, "Brillo propio (0 = del teléfono)", 0, 100, rInt("brightness", 0), "brightness", "%");
         addSettingSeek(box, t, "Meta diaria de lectura", 5, 180, prefs.getInt("dailyGoalMin", 20), "dailyGoalMin", " min");
-        CheckBox vol = new CheckBox(this);
+        CheckBox vol = check();
         vol.setMinHeight(dp(48));
         vol.setText("Pasar página con botones de volumen");
         vol.setTextColor(t.text);
         vol.setChecked(prefs.getBoolean("volumeKeys", false));
         vol.setOnCheckedChangeListener((v, checked) -> prefs.edit().putBoolean("volumeKeys", checked).apply());
         box.addView(vol, lpMatch());
-        CheckBox night = new CheckBox(this);
+        CheckBox night = check();
         night.setMinHeight(dp(48));
         night.setText("Modo noche automático (19:00–07:00)");
         night.setTextColor(t.text);
@@ -3574,7 +3654,7 @@ public class MainActivity extends Activity {
         });
         box.addView(fontBtn, optionLp());
         addSettingSeek(box, t, "Filtro cálido nocturno", 0, 40, rInt("warmFilter", 0), "warmFilter", "%");
-        CheckBox tap = new CheckBox(this);
+        CheckBox tap = check();
         tap.setMinHeight(dp(48));
         tap.setText("Tocar lados para pasar página, centro para barras");
         tap.setTextColor(t.text);
@@ -3608,14 +3688,14 @@ public class MainActivity extends Activity {
         addOptionCheck(box, t, "Mostrar tiempo restante estimado", "showRemaining", true);
         addSettingSeek(box, t, "Tu velocidad de lectura", 80, 450, prefs.getInt("wordsPerMinute", 200), "wordsPerMinute", " palabras/min");
         addSettingSeek(box, t, "Recordatorio de descanso visual (0 = no)", 0, 60, prefs.getInt("breakReminderMin", 0), "breakReminderMin", " min");
-        CheckBox focus = new CheckBox(this);
+        CheckBox focus = check();
         focus.setMinHeight(dp(48));
         focus.setText("Modo enfoque (barras ocultas al abrir)");
         focus.setTextColor(t.text);
         focus.setChecked(rBool("focusMode", false));
         focus.setOnCheckedChangeListener((v, checked) -> putRBool("focusMode", checked));
         box.addView(focus, lpMatch());
-        CheckBox hyph = new CheckBox(this);
+        CheckBox hyph = check();
         hyph.setMinHeight(dp(48));
         hyph.setText("Separación de sílabas (guiones)");
         hyph.setTextColor(t.text);
@@ -3624,21 +3704,21 @@ public class MainActivity extends Activity {
             putRBool("hyphenation", checked); applyTextSettings();
         });
         box.addView(hyph, lpMatch());
-        CheckBox invert = new CheckBox(this);
+        CheckBox invert = check();
         invert.setMinHeight(dp(48));
         invert.setText("PDF/cómic: invertir colores (noche)");
         invert.setTextColor(t.text);
         invert.setChecked(rBool("pageInvert", false));
         invert.setOnCheckedChangeListener((v, checked) -> putRBool("pageInvert", checked));
         box.addView(invert, lpMatch());
-        CheckBox crop = new CheckBox(this);
+        CheckBox crop = check();
         crop.setMinHeight(dp(48));
         crop.setText("PDF/cómic: recortar márgenes");
         crop.setTextColor(t.text);
         crop.setChecked(rBool("pageCrop", false));
         crop.setOnCheckedChangeListener((v, checked) -> putRBool("pageCrop", checked));
         box.addView(crop, lpMatch());
-        CheckBox dbl = new CheckBox(this);
+        CheckBox dbl = check();
         dbl.setMinHeight(dp(48));
         dbl.setText("Manga/cómic: doble página en CBZ/CBR");
         dbl.setTextColor(t.text);
@@ -3646,7 +3726,7 @@ public class MainActivity extends Activity {
         dbl.setOnCheckedChangeListener((v, checked) -> putRBool("doublePage", checked));
         box.addView(dbl, lpMatch());
 
-        new AlertDialog.Builder(this).setTitle("Aa · Ajustes de lectura").setView(sv)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Aa · Ajustes de lectura").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> {
                     saveReaderPosition();
                     showReader();
@@ -3658,7 +3738,7 @@ public class MainActivity extends Activity {
         TextView lab = tv(label + ": " + value + suffix, 15, t.text, false);
         LinearLayout.LayoutParams lp1 = lpMatch(); lp1.topMargin = dp(16);
         box.addView(lab, lp1);
-        SeekBar seek = new SeekBar(this);
+        SeekBar seek = seek();
         seek.setMax(max - min);
         seek.setProgress(Math.max(0, Math.min(max - min, value - min)));
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -3867,7 +3947,7 @@ public class MainActivity extends Activity {
         TextView rateLab = tv("Velocidad: " + prefs.getInt("ttsRate", 100) + "%", 15, t.text, false);
         LinearLayout.LayoutParams rp = lpMatch(); rp.topMargin = dp(16);
         box.addView(rateLab, rp);
-        SeekBar rate = new SeekBar(this);
+        SeekBar rate = seek();
         rate.setMax(150);
         rate.setProgress(prefs.getInt("ttsRate", 100) - 50);
         rate.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -3884,7 +3964,7 @@ public class MainActivity extends Activity {
 
         TextView pitchLab = tv("Tono: " + prefs.getInt("ttsPitch", 100) + "%", 15, t.text, false);
         box.addView(pitchLab, rp);
-        SeekBar pitch = new SeekBar(this);
+        SeekBar pitch = seek();
         pitch.setMax(100);
         pitch.setProgress(prefs.getInt("ttsPitch", 100) - 50);
         pitch.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -3899,7 +3979,7 @@ public class MainActivity extends Activity {
         });
         box.addView(pitch, lpMatch());
 
-        CheckBox autoNext = new CheckBox(this);
+        CheckBox autoNext = check();
 
         autoNext.setMinHeight(dp(48));
         autoNext.setText("Seguir con el siguiente capítulo");
@@ -3915,7 +3995,7 @@ public class MainActivity extends Activity {
         sleepBtn.setOnClickListener(v -> {
             String[] opts = {"Sin temporizador", "10 minutos", "20 minutos", "30 minutos", "60 minutos"};
             int[] mins = {0, 10, 20, 30, 60};
-            new AlertDialog.Builder(this).setTitle("🌙 Dormir la voz en…")
+            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌙 Dormir la voz en…")
                     .setItems(opts, (d, i) -> {
                         handler.removeCallbacks(ttsSleepRunnable);
                         if (mins[i] > 0) {
@@ -3930,7 +4010,7 @@ public class MainActivity extends Activity {
         box.addView(pronBtn, optionLp());
         updateTtsCenter(ttsPlaying);
 
-        new AlertDialog.Builder(this).setTitle("🔊 Centro de voz").setView(box)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔊 Centro de voz").setView(box)
                 .setPositiveButton("▶ Leer capítulo", (d, i) -> speakChapter())
                 .setNegativeButton("Cerrar", (d, i) -> ttsStatus = null)
                 .setOnDismissListener(d -> ttsStatus = null)
@@ -3949,7 +4029,7 @@ public class MainActivity extends Activity {
             Voice v = voices.get(i);
             names[i] = v.getLocale().getDisplayName(new Locale("es", "MX")) + " · " + v.getName();
         }
-        new AlertDialog.Builder(this).setTitle("🗣 Voz").setItems(names, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🗣 Voz").setItems(names, (d, i) -> {
             tts.setVoice(voices.get(i));
             prefs.edit().putString("ttsVoice", voices.get(i).getName()).apply();
             toast("✓ Voz cambiada");
@@ -3958,11 +4038,11 @@ public class MainActivity extends Activity {
     }
 
     private void ttsPronunciations() {
-        EditText input = new EditText(this);
+        EditText input = input();
         input.setHint("Una por línea: palabra=pronunciación\nEjemplo: zakponeck=sakponek");
         input.setMinLines(5);
         input.setText(prefs.getString("ttsReplacements", ""));
-        new AlertDialog.Builder(this).setTitle("🗣 Pronunciaciones personalizadas")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🗣 Pronunciaciones personalizadas")
                 .setMessage("La voz dirá la pronunciación que escribas. Una por línea con el formato palabra=pronunciación.")
                 .setView(input)
                 .setPositiveButton("Guardar", (d, i) -> {
@@ -4394,11 +4474,11 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(10), dp(22), dp(10));
-        EditText title = new EditText(this); title.setHint("Título"); title.setText(b.title);
-        EditText author = new EditText(this); author.setHint("Autor"); author.setText(b.author);
-        EditText series = new EditText(this); series.setHint("Serie / saga (opcional)"); series.setText(b.series);
+        EditText title = input(); title.setHint("Título"); title.setText(b.title);
+        EditText author = input(); author.setHint("Autor"); author.setText(b.author);
+        EditText series = input(); series.setHint("Serie / saga (opcional)"); series.setText(b.series);
         box.addView(title, lpMatch()); box.addView(author, lpMatch()); box.addView(series, lpMatch());
-        new AlertDialog.Builder(this).setTitle("✏ Editar datos del libro").setView(box)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("✏ Editar datos del libro").setView(box)
                 .setPositiveButton("Guardar", (d, i) -> {
                     if (!title.getText().toString().trim().isEmpty())
                         b.title = title.getText().toString().trim();
@@ -4441,9 +4521,9 @@ public class MainActivity extends Activity {
     }
 
     private void searchAllBooks() {
-        EditText q = new EditText(this);
+        EditText q = input();
         q.setHint("Palabra o frase en todos tus libros…");
-        new AlertDialog.Builder(this).setTitle("🔍 Buscar en todos los libros").setView(q)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en todos los libros").setView(q)
                 .setPositiveButton("Buscar", (d, i) -> {
                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                     if (needle.isEmpty()) return;
@@ -4476,7 +4556,7 @@ public class MainActivity extends Activity {
                         }
                         handler.post(() -> {
                             if (hits.isEmpty()) { toast("Sin resultados en tus libros"); return; }
-                            new AlertDialog.Builder(this).setTitle(hits.size() + " resultado(s)")
+                            new AlertDialog.Builder(this, dialogThemeRes()).setTitle(hits.size() + " resultado(s)")
                                     .setItems(labels.toArray(new String[0]), (d2, which) -> {
                                         Object[] hit = hits.get(which);
                                         Book b = (Book) hit[0];
@@ -4501,7 +4581,7 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (Book b : dups) sb.append("• ").append(b.title).append(" (").append(b.format)
                 .append(", ").append(humanSize(b.size)).append(")\n");
-        new AlertDialog.Builder(this).setTitle("🧹 Duplicados (" + dups.size() + ")")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧹 Duplicados (" + dups.size() + ")")
                 .setMessage("Se conserva la primera copia de cada libro. Se eliminarían:\n\n" + sb)
                 .setPositiveButton("Eliminar duplicados", (d, i) -> {
                     for (Book b : dups) {
@@ -4539,11 +4619,11 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(10), dp(22), dp(10));
         box.addView(tv("Catálogos OPDS gratuitos: pega la URL del catálogo (por ejemplo el de Project Gutenberg o tu servidor Calibre) y descarga EPUB/PDF directo a tu biblioteca.", 14, theme().text, false));
-        EditText url = new EditText(this);
+        EditText url = input();
         url.setHint("https://…/opds");
         url.setText(prefs.getString("opdsUrl", "https://www.gutenberg.org/ebooks.opds/"));
         box.addView(url, lpMatch());
-        new AlertDialog.Builder(this).setTitle("🌐 Catálogos OPDS").setView(box)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌐 Catálogos OPDS").setView(box)
                 .setPositiveButton("Abrir catálogo", (d, i) -> {
                     String u = url.getText().toString().trim();
                     if (u.isEmpty()) return;
@@ -4583,7 +4663,7 @@ public class MainActivity extends Activity {
                 }
                 handler.post(() -> {
                     if (labels.isEmpty()) { toast("El catálogo no traía libros descargables"); return; }
-                    new AlertDialog.Builder(this).setTitle("🌐 OPDS")
+                    new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌐 OPDS")
                             .setItems(labels.toArray(new String[0]), (d, which) -> {
                                 String[] link = links.get(which);
                                 String abs = resolveUrl(url, link[1]);
@@ -4682,17 +4762,17 @@ public class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(10), dp(22), dp(10));
         box.addView(tv("Sincroniza progreso, marcadores y subrayados con tu servidor WebDAV (Nextcloud, ownCloud, etc.). La contraseña no se guarda.", 14, theme().text, false));
-        EditText url = new EditText(this);
+        EditText url = input();
         url.setHint("https://tu-servidor/remote.php/dav/files/usuario/tu-libro-flow.json");
         url.setText(prefs.getString("webdavUrl", ""));
-        EditText user = new EditText(this);
+        EditText user = input();
         user.setHint("Usuario");
         user.setText(prefs.getString("webdavUser", ""));
-        EditText pass = new EditText(this);
+        EditText pass = input();
         pass.setHint("Contraseña (no se guarda)");
         pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(url, lpMatch()); box.addView(user, lpMatch()); box.addView(pass, lpMatch());
-        new AlertDialog.Builder(this).setTitle("☁ WebDAV").setView(box)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("☁ WebDAV").setView(box)
                 .setPositiveButton("⬆ Subir respaldo", (d, i) -> webdavSync(
                         url.getText().toString().trim(), user.getText().toString().trim(),
                         pass.getText().toString(), true))
@@ -4740,15 +4820,15 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(10), dp(22), dp(10));
-        EditText col = new EditText(this);
+        EditText col = input();
         col.setHint("Colección (ej. Novela, Manga, Derecho)");
         col.setText(b.collection);
         box.addView(col, lpMatch());
-        EditText tg = new EditText(this);
+        EditText tg = input();
         tg.setHint("Etiquetas separadas por coma");
         tg.setText(b.tags);
         box.addView(tg, lpMatch());
-        new AlertDialog.Builder(this).setTitle("📁 Colección y etiquetas").setView(box)
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📁 Colección y etiquetas").setView(box)
                 .setPositiveButton("Guardar", (d, i) -> {
                     b.collection = col.getText().toString().trim();
                     b.tags = tg.getText().toString().trim();
@@ -4795,12 +4875,12 @@ public class MainActivity extends Activity {
         String[] colors = {"Amarillo", "Verde", "Rosa", "Azul", "Naranja", "Morado"};
         String[] styles = {"Fondo", "Subrayado", "Tachado"};
         String[] cats = {"General", "Importante", "Duda", "Cita", "Estudio jurídico", "Tarea"};
-        new AlertDialog.Builder(this).setTitle("🖍 Color").setItems(colors, (d, ci) ->
-            new AlertDialog.Builder(this).setTitle("🖍 Estilo").setItems(styles, (d2, si) ->
-                new AlertDialog.Builder(this).setTitle("🖍 Categoría").setItems(cats, (d3, ki) -> {
-                    EditText note = new EditText(this);
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Color").setItems(colors, (d, ci) ->
+            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Estilo").setItems(styles, (d2, si) ->
+                new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Categoría").setItems(cats, (d3, ki) -> {
+                    EditText note = input();
                     note.setHint("Nota (opcional)");
-                    new AlertDialog.Builder(this)
+                    new AlertDialog.Builder(this, dialogThemeRes())
                             .setTitle(colors[ci] + " · " + styles[si] + " · " + cats[ki])
                             .setMessage("«" + sel.substring(0, Math.min(160, sel.length())) + "…»")
                             .setView(note)
@@ -4826,10 +4906,10 @@ public class MainActivity extends Activity {
         if (list.isEmpty()) { toast("Sin subrayados para mostrar"); return; }
         String[] items = new String[list.size()];
         for (int i = 0; i < list.size(); i++) items[i] = highlightLabel(list.get(i));
-        new AlertDialog.Builder(this).setTitle("🖍 Subrayados (" + list.size() + ")")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Subrayados (" + list.size() + ")")
                 .setItems(items, (d, i) -> {
                     Highlight h = list.get(i);
-                    AlertDialog.Builder b = new AlertDialog.Builder(this)
+                    AlertDialog.Builder b = new AlertDialog.Builder(this, dialogThemeRes())
                             .setTitle("🖍 " + h.category + " · " + h.color + "/" + h.style)
                             .setMessage("«" + h.text + "»" + (h.note.isEmpty() ? "" : "\n\nNota: " + h.note))
                             .setNegativeButton("Cerrar", null)
@@ -4891,13 +4971,13 @@ public class MainActivity extends Activity {
         if (highlights.isEmpty()) { toast("Todavía no tienes subrayados"); return; }
         String[] opts = {"Ver todos", "🔍 Buscar en subrayados", "↗ Compartir texto",
                 "↗ Exportar Markdown", "↗ Exportar HTML"};
-        new AlertDialog.Builder(this).setTitle("🖍 Subrayados y notas (" + highlights.size() + ")")
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Subrayados y notas (" + highlights.size() + ")")
                 .setItems(opts, (d, i) -> {
                     if (i == 0) showHighlightList(new ArrayList<>(highlights), false);
                     else if (i == 1) {
-                        EditText q = new EditText(this);
+                        EditText q = input();
                         q.setHint("Palabra, categoría, color o nota…");
-                        new AlertDialog.Builder(this).setTitle("🔍 Buscar en subrayados").setView(q)
+                        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en subrayados").setView(q)
                                 .setPositiveButton("Buscar", (d2, j) -> {
                                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                                     List<Highlight> found = new ArrayList<>();
@@ -4921,7 +5001,7 @@ public class MainActivity extends Activity {
         String word = sel.split("\\s+")[0].replaceAll("[^\\p{L}\\p{N}-]", "");
         String[] opts = {"📖 Buscar significado de «" + word + "»", "🌐 Traducir selección",
                 "📝 Guardar en Mi vocabulario"};
-        new AlertDialog.Builder(this).setTitle("Diccionario").setItems(opts, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Diccionario").setItems(opts, (d, i) -> {
             if (i == 2) { addVocabulary(word, sel); return; }
             try {
                 String url = i == 0
@@ -4943,7 +5023,7 @@ public class MainActivity extends Activity {
         };
         String[] names = new String[presets.length];
         for (int i = 0; i < presets.length; i++) names[i] = presets[i][0];
-        new AlertDialog.Builder(this).setTitle("🎨 Tema personalizado").setItems(names, (d, i) -> {
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🎨 Tema personalizado").setItems(names, (d, i) -> {
             prefs.edit().putBoolean("customTheme", true)
                     .putInt("customBg", Color.parseColor(presets[i][1]))
                     .putInt("customSurface", Color.parseColor(presets[i][2]))
