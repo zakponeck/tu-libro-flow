@@ -160,6 +160,8 @@ public class MainActivity extends Activity {
         int rating = 0;            // 0 sin calificar, 1..5 estrellas
         String status = "";        // Quiero leer / Leyendo / Pausado / Terminado
         boolean hidden = false;    // privado con PIN
+        transient String searchCache = null;   // título+autor+… sin acentos
+        transient int searchCacheKey = 0;
 
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
@@ -282,6 +284,14 @@ public class MainActivity extends Activity {
     private int libraryLimit = 48;       // paginación de la biblioteca
     private String librarySignature = "";
     private String lastSaveSignature = null;
+    // Guardado fuera del hilo principal: escribir 3 JSON + .bak + widget
+    // (con decodificación de portada) en cada toque frenaba la biblioteca
+    // y el lector. Se serializa aquí y el disco trabaja en segundo plano;
+    // si llegan varios guardados seguidos solo se escribe el último.
+    private final ExecutorService saveExecutor = Executors.newSingleThreadExecutor();
+    private final Object saveLock = new Object();
+    private String[] pendingSave = null;
+    private boolean saveWriting = false;
     private String richCacheKey = "";
     private CharSequence richCache = null;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -498,7 +508,7 @@ public class MainActivity extends Activity {
     }
     private String appVersion() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Exception e) { return "1.4.5"; }
+        catch (Exception e) { return "1.4.6"; }
     }
     // String.join es API 26; esto mantiene Android 7 (API 24) sin desugar extra.
     private static String joinParts(List<String> parts, String sep) {
@@ -559,7 +569,9 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(pendingReaderSave);
         stopAutoScroll();
         saveReaderPosition();
-        saveData();
+        // Al pasar a segundo plano el guardado se vacía ya, en síncrono:
+        // si el sistema mata el proceso, nada queda en la cola.
+        flushSaveData();
     }
 
     private Runnable pendingConfigRefresh;
@@ -620,6 +632,8 @@ public class MainActivity extends Activity {
         // escaneo, búsqueda, guardado, temporizador TTS ni redibujo.
         handler.removeCallbacksAndMessages(null);
         if (currentToast != null) { currentToast.cancel(); currentToast = null; }
+        flushSaveData();
+        saveExecutor.shutdown();
         coverExecutor.shutdownNow();
         pageExecutor.shutdownNow();
         stopAutoScroll();
@@ -712,9 +726,6 @@ public class MainActivity extends Activity {
                     + ":" + hlJson.hashCode() + ":" + hlJson.length();
             if (signature.equals(lastSaveSignature)) return;
             lastSaveSignature = signature;
-            writeTextFile(new File(getFilesDir(), "library.json"), libJson);
-            writeTextFile(new File(getFilesDir(), "bookmarks.json"), bmJson);
-            writeTextFile(new File(getFilesDir(), "highlights.json"), hlJson);
             Book cont = null;
             for (Book b : books) if (b.lastRead > 0 && !b.finished && (cont == null || b.lastRead > cont.lastRead)) cont = b;
             String widgetCover = "";
@@ -722,14 +733,60 @@ public class MainActivity extends Activity {
                 File cf = new File(coversDir(), cont.coverName);
                 if (cf.exists()) widgetCover = cf.getAbsolutePath();
             }
-            prefs.edit().putString("widgetTitle", cont == null ? "Toca para abrir tu biblioteca" : cont.title)
-                .putString("widgetAuthor", cont == null ? "" : cont.author)
-                .putString("widgetCover", widgetCover)
-                .putString("widgetBookId", cont == null ? "" : cont.id)
-                .putLong("widgetUpdated", System.currentTimeMillis())
-                .putInt("widgetProgress", cont == null ? 0 : (int) Math.round(cont.progress * 100)).apply();
-            try { ContinueWidget.updateAll(this); } catch (Exception ignored) { }
+            String[] job = {libJson, bmJson, hlJson,
+                    cont == null ? "Toca para abrir tu biblioteca" : cont.title,
+                    cont == null ? "" : cont.author, widgetCover,
+                    cont == null ? "" : cont.id,
+                    String.valueOf(cont == null ? 0 : (int) Math.round(cont.progress * 100))};
+            synchronized (saveLock) {
+                pendingSave = job; // solo importa el estado más nuevo
+                if (saveWriting) return;
+                saveWriting = true;
+            }
+            try {
+                saveExecutor.execute(this::drainSaves);
+            } catch (Exception rejected) {
+                // Executor ya cerrado (destruyendo): escribe en el acto.
+                synchronized (saveLock) { saveWriting = false; }
+                flushSaveData();
+            }
         } catch (Exception ignored) { }
+    }
+
+    private void drainSaves() {
+        while (true) {
+            synchronized (saveLock) {
+                String[] job = pendingSave;
+                pendingSave = null;
+                if (job == null) { saveWriting = false; return; }
+                try { writeSave(job); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    /** Vacía el guardado pendiente ahora mismo (pausa/cierre de la app). */
+    private void flushSaveData() {
+        saveData();
+        synchronized (saveLock) {
+            String[] job = pendingSave;
+            pendingSave = null;
+            if (job != null) {
+                try { writeSave(job); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    private void writeSave(String[] job) throws Exception {
+        writeTextFile(new File(getFilesDir(), "library.json"), job[0]);
+        writeTextFile(new File(getFilesDir(), "bookmarks.json"), job[1]);
+        writeTextFile(new File(getFilesDir(), "highlights.json"), job[2]);
+        prefs.edit().putString("widgetTitle", job[3])
+            .putString("widgetAuthor", job[4])
+            .putString("widgetCover", job[5])
+            .putString("widgetBookId", job[6])
+            .putLong("widgetUpdated", System.currentTimeMillis())
+            .putInt("widgetProgress", Integer.parseInt(job[7])).apply();
+        try { ContinueWidget.updateAll(this); } catch (Exception ignored) { }
     }
 
     private String readTextFile(File f) throws Exception {
@@ -872,6 +929,19 @@ public class MainActivity extends Activity {
         if (eink()) { s.setProgressTintList(ColorStateList.valueOf(Color.BLACK)); s.setThumbTintList(ColorStateList.valueOf(Color.BLACK)); }
         s.setPadding(dp(16), dp(12), dp(16), dp(12));
         return s;
+    }
+    // Normalizar (quitar acentos) es caro: se hace una vez por libro y se
+    // reusa en cada tecla de búsqueda; si editas título/autor/etc., la
+    // clave cambia y se recalcula solo ese libro.
+    private String searchText(Book b) {
+        int key = (b.title + "\n" + b.author + "\n" + b.collection
+                + "\n" + b.tags + "\n" + b.series).hashCode();
+        if (b.searchCache == null || b.searchCacheKey != key) {
+            b.searchCacheKey = key;
+            b.searchCache = norm(b.title) + "\n" + norm(b.author) + "\n"
+                    + norm(b.collection) + "\n" + norm(b.tags) + "\n" + norm(b.series);
+        }
+        return b.searchCache;
     }
     private String norm(String value) {
         if (value == null) return "";
@@ -1162,11 +1232,7 @@ public class MainActivity extends Activity {
                     || filter.equals("DOCX") || filter.equals("MOBI"))
                     && !b.format.equals(filter)) continue;
             if (filter.startsWith("📁 ") && !b.collection.equals(filter.substring(3))) continue;
-            if (!q.isEmpty() && !(norm(b.title).contains(q)
-                    || norm(b.author).contains(q)
-                    || norm(b.collection).contains(q)
-                    || norm(b.tags).contains(q)
-                    || norm(b.series).contains(q))) continue;
+            if (!q.isEmpty() && !searchText(b).contains(q)) continue;
             out.add(b);
         }
         Comparator<Book> cmp;
@@ -1230,27 +1296,25 @@ public class MainActivity extends Activity {
             addShelf(list, t, "▶ Seguir leyendo", shelfBooks(0));
             addShelf(list, t, "★ Favoritos", shelfBooks(1));
             addShelf(list, t, "🆕 Recientes", shelfBooks(2));
-            java.util.LinkedHashSet<String> cols = new java.util.LinkedHashSet<>();
-            for (Book b : books) if (!b.collection.isEmpty()) cols.add(b.collection);
-            for (String c : cols) {
-                List<Book> inCol = new ArrayList<>();
-                for (Book b : vis) if (b.collection.equals(c)) inCol.add(b);
-                addShelf(list, t, "📁 " + c, inCol);
+            // Agrupar en una sola pasada: antes cada colección/autor/serie
+            // volvía a recorrer toda la biblioteca (lento con muchos libros).
+            java.util.LinkedHashMap<String, List<Book>> byCol = new java.util.LinkedHashMap<>();
+            java.util.LinkedHashMap<String, List<Book>> byAuthor = new java.util.LinkedHashMap<>();
+            java.util.LinkedHashMap<String, List<Book>> bySeries = new java.util.LinkedHashMap<>();
+            for (Book b : vis) {
+                if (!b.collection.isEmpty())
+                    byCol.computeIfAbsent(b.collection, k -> new ArrayList<>()).add(b);
+                if (!b.author.isEmpty())
+                    byAuthor.computeIfAbsent(b.author, k -> new ArrayList<>()).add(b);
+                if (!b.series.isEmpty())
+                    bySeries.computeIfAbsent(b.series, k -> new ArrayList<>()).add(b);
             }
-            java.util.LinkedHashSet<String> authors = new java.util.LinkedHashSet<>();
-            for (Book b : vis) if (!b.author.isEmpty()) authors.add(b.author);
-            for (String a : authors) {
-                List<Book> byAuthor = new ArrayList<>();
-                for (Book b : vis) if (b.author.equals(a)) byAuthor.add(b);
-                if (byAuthor.size() > 1) addShelf(list, t, "✍ " + a, byAuthor);
-            }
-            java.util.LinkedHashSet<String> seriesSet = new java.util.LinkedHashSet<>();
-            for (Book b : vis) if (!b.series.isEmpty()) seriesSet.add(b.series);
-            for (String sr : seriesSet) {
-                List<Book> inSeries = new ArrayList<>();
-                for (Book b : vis) if (b.series.equals(sr)) inSeries.add(b);
-                addShelf(list, t, "📚 Serie: " + sr, inSeries);
-            }
+            for (java.util.Map.Entry<String, List<Book>> e : byCol.entrySet())
+                addShelf(list, t, "📁 " + e.getKey(), e.getValue());
+            for (java.util.Map.Entry<String, List<Book>> e : byAuthor.entrySet())
+                if (e.getValue().size() > 1) addShelf(list, t, "✍ " + e.getKey(), e.getValue());
+            for (java.util.Map.Entry<String, List<Book>> e : bySeries.entrySet())
+                addShelf(list, t, "📚 Serie: " + e.getKey(), e.getValue());
             list.addView(tv("📚 Todos tus libros", 19, t.text, true));
             GridLayout grid = new GridLayout(this);
             grid.setColumnCount(gridColumns());
@@ -1773,7 +1837,10 @@ public class MainActivity extends Activity {
         if (scanning) { if (manual) toast("Ya estoy escaneando tus libros…"); return; }
         scanning = true;
         scanStatus = "🔎 Escaneando tu teléfono en busca de libros…";
-        if (current == null) showLibrary();
+        // El escaneo automático no redibuja la biblioteca al arrancar:
+        // reconstruir todas las tarjetas a los 600 ms se notaba como un
+        // tirón justo al abrir. Solo el manual muestra el avance.
+        if (manual && current == null) showLibrary();
         new Thread(() -> {
             int added = 0, found = 0;
             try {
@@ -1829,7 +1896,9 @@ public class MainActivity extends Activity {
                             ? "Escaneo listo: no encontré libros en Download, Documents ni carpetas de libros"
                             : "🔎 Activa el acceso a archivos o elige una carpeta para escanear automáticamente";
                 saveData();
-                if (current == null) showLibrary();
+                // Sin libros nuevos no hay nada que redibujar; el estado
+                // queda guardado y se ve la próxima vez que entres.
+                if (current == null && (manual || addedF > 0)) showLibrary();
                 if (manual || addedF > 0) toast(scanStatus);
             });
         }).start();

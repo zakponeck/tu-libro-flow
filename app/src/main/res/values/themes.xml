@@ -5,6 +5,8 @@
         <item name="android:statusBarColor">#7C2D12</item>
         <item name="android:navigationBarColor">#7C2D12</item>
         <item name="android:alertDialogTheme">@style/DialogLight</item>
+        <item name="android:listPreferredItemHeight">48dp</item>
+        <item name="android:listPreferredItemHeightSmall">48dp</item>
     </style>
 
     <style name="DialogButton">
@@ -24,6 +26,8 @@
         <item name="android:textColorSecondary">#FF6B4A35</item>
         <item name="android:colorAccent">#FFEA580C</item>
         <item name="android:buttonBarButtonStyle">@style/DialogButton</item>
+        <item name="android:listPreferredItemHeight">48dp</item>
+        <item name="android:listPreferredItemHeightSmall">48dp</item>
     </style>
 
     <style name="DialogDark" parent="android:Theme.Material.Dialog.Alert">
@@ -32,6 +36,8 @@
         <item name="android:textColorSecondary">#FFC9B299</item>
         <item name="android:colorAccent">#FFF59E0B</item>
         <item name="android:buttonBarButtonStyle">@style/DialogButton</item>
+        <item name="android:listPreferredItemHeight">48dp</item>
+        <item name="android:listPreferredItemHeightSmall">48dp</item>
     </style>
 
     <style name="DialogEink" parent="android:Theme.Material.Light.Dialog.Alert">
@@ -41,5 +47,7 @@
         <item name="android:textColorSecondary">#FF333333</item>
         <item name="android:colorAccent">#FF000000</item>
         <item name="android:buttonBarButtonStyle">@style/DialogButton</item>
+        <item name="android:listPreferredItemHeight">48dp</item>
+        <item name="android:listPreferredItemHeightSmall">48dp</item>
     </style>
 </resources>
