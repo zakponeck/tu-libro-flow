@@ -4,6 +4,10 @@ Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)
 
 Código original desde cero (Java; única librería externa: junrar para RAR, ver `docs/LICENCIAS.md`). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
+## Funciones v1.5.0
+
+- **v1.5.0 (Moon+ viable, sin copiar + arquitecturas):** voz TTS con resaltado en el lector de la parte que se está leyendo y desplazamiento a esa línea (interruptor en 🔊 Centro de voz), desplazamiento automático suave por fracción de píxel, espaciado entre párrafos en Aa, y al seleccionar texto aparecen «📖 Diccionario» y «🖍 Subrayar» en el propio menú de selección. Nueva sección **Compatibilidad y arquitecturas** en ⚙ Opciones: detecta Android/API, tipo de equipo (teléfono/tablet/plegable/TV), 32/64 bits y arquitectura del equipo, y explica que el APK es universal **arm64-v8a, armeabi-v7a, x86_64 y x86** desde Android 7, sin código nativo propio y con alineación de página de 16 KB — por eso pesa poco frente a lectores con librerías nativas por arquitectura. Temas, márgenes, interlineado, marcadores con nota, estadísticas, portadas y sincronización WebDAV ya existían y no se duplicaron. Sin DRM/AZW3/DjVu.
+
 ## Funciones v1.4.7
 
 - **v1.4.7 (pulido):** portadas, páginas de cómic (incluida la segunda en doble página, con su propio muestreo) e imágenes EPUB con techo de alto al decodificar, para que una imagen altísima no agote la memoria; importar/escanear que termina tras cerrar ya no muestra avisos ni diálogos sobre la pantalla cerrada. Créditos de zakponeck (vargvikernes05@gmail.com) en Ajustes.

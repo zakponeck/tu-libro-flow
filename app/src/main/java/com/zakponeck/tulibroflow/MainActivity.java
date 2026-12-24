@@ -52,6 +52,10 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextWatcher;
 import android.text.style.AlignmentSpan;
+import android.text.style.BackgroundColorSpan;
+import android.view.ActionMode;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.text.style.ImageSpan;
 import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
@@ -329,6 +333,8 @@ public class MainActivity extends Activity {
     private int ttsIndex = 0;
     private boolean ttsPlaying = false;
     private TextView ttsStatus;
+    private CharSequence ttsBaseText;
+    private float autoScrollAccum = 0f;
     private List<String> chapterHtmls = new ArrayList<>();
     private List<String> chapterHrefs = new ArrayList<>();
     private View readerTopBar, readerBottomBar;
@@ -1981,7 +1987,9 @@ public class MainActivity extends Activity {
         card.addView(tv("📚 Tu Libro Flow v" + appVersion(), 17, t.text, true));
         card.addView(tv("Creado por Brandon Alberto Mendoza Morales (zakponeck)", 15, t.text, false));
         card.addView(tv("Código original desde cero. Universal: teléfono, tablet, "
-                + "plegable, TV y E-Ink, desde Android 7. Sin DRM, AZW3 ni DjVu.",
+                + "plegable, TV y E-Ink, desde Android 7. Arquitecturas: arm64-v8a, "
+                + "armeabi-v7a, x86_64 y x86 en un solo APK (sin código nativo, "
+                + "páginas de 16 KB). Sin DRM, AZW3 ni DjVu.",
                 13, t.muted, false));
         LinearLayout.LayoutParams cp = lpMatch(); cp.topMargin = dp(10);
         box.addView(card, cp);
@@ -2154,6 +2162,27 @@ public class MainActivity extends Activity {
         Button importStyle = btn("↙ Importar personalización (pegar texto)", t.surface, t.text);
         importStyle.setOnClickListener(v -> importPersonalization());
         box.addView(importStyle, optionLp());
+
+        TextView compatHead = tv("Compatibilidad y arquitecturas", 17, t.text, true);
+        LinearLayout.LayoutParams ch = lpMatch(); ch.topMargin = dp(20);
+        box.addView(compatHead, ch);
+        StringBuilder abis = new StringBuilder();
+        for (String abi : Build.SUPPORTED_ABIS) {
+            if (abis.length() > 0) abis.append(", ");
+            abis.append(abi);
+        }
+        boolean is64 = Build.SUPPORTED_64_BIT_ABIS != null && Build.SUPPORTED_64_BIT_ABIS.length > 0;
+        int sw = getResources().getConfiguration().smallestScreenWidthDp;
+        String form = isTv() ? "TV" : sw >= 600 ? "tablet / plegable abierto"
+                : sw >= 480 ? "plegable / pantalla grande" : "teléfono";
+        box.addView(tv("Este equipo: Android " + Build.VERSION.RELEASE + " (API "
+                + Build.VERSION.SDK_INT + ") · " + form + " · "
+                + (is64 ? "64 bits" : "32 bits") + "\nArquitectura del equipo: " + abis
+                + "\nEste APK es universal: arm64-v8a, armeabi-v7a, x86_64 y x86, "
+                + "desde Android 7, sin código nativo propio y con alineación de "
+                + "página de 16 KB. Un solo archivo instala en teléfono, tablet, "
+                + "plegable, TV y E-Ink; por eso pesa poco frente a lectores con "
+                + "librerías nativas por arquitectura.", 13, t.muted, false));
 
         addCredits(box, t);
         new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⚙ Opciones y ajustes").setView(sv)
@@ -3237,6 +3266,20 @@ public class MainActivity extends Activity {
             int side = readerSidePaddingPx();
             readerText.setPadding(side, dp(18), side, dp(60));
             readerText.setTextIsSelectable(true);
+            readerText.setCustomSelectionActionModeCallback(new ActionMode.Callback() {
+                public boolean onCreateActionMode(ActionMode mode, Menu menu) {
+                    menu.add(0, 901, 0, "📖 Diccionario");
+                    menu.add(0, 902, 1, "🖍 Subrayar");
+                    return true;
+                }
+                public boolean onPrepareActionMode(ActionMode mode, Menu menu) { return false; }
+                public boolean onActionItemClicked(ActionMode mode, MenuItem item) {
+                    if (item.getItemId() == 901) { dictionarySelection(); mode.finish(); return true; }
+                    if (item.getItemId() == 902) { addHighlight(); mode.finish(); return true; }
+                    return false;
+                }
+                public void onDestroyActionMode(ActionMode mode) { }
+            });
             readerScroll.addView(readerText);
             root.addView(readerScroll, lp(LinearLayout.LayoutParams.MATCH_PARENT, 0));
             ((LinearLayout.LayoutParams) readerScroll.getLayoutParams()).weight = 1;
@@ -3548,6 +3591,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderUnit(double ratio) {
+        ttsBaseText = null;
         Theme t = theme();
         if (progressSeek != null) progressSeek.setProgress(unit);
         updateProgressLabel(unit);
@@ -3584,7 +3628,14 @@ public class MainActivity extends Activity {
                 }
                 readerText.setText(richCache);
             } else {
-                readerText.setText((title.isEmpty() ? "" : title + "\n\n") + chapterTexts.get(unit));
+                String body = chapterTexts.get(unit);
+                int para = Math.max(0, Math.min(3, rInt("paraSpacing", 0)));
+                if (para > 0) {
+                    StringBuilder extra = new StringBuilder("\n\n");
+                    for (int i = 0; i < para; i++) extra.append("\n");
+                    body = body.replace("\n\n", extra.toString());
+                }
+                readerText.setText((title.isEmpty() ? "" : title + "\n\n") + body);
             }
             readerScroll.post(() -> {
                 int max = readerText.getHeight() - readerScroll.getHeight();
@@ -3897,10 +3948,14 @@ public class MainActivity extends Activity {
             if (readerScroll.getScrollY() >= max - 2) {
                 if (unit < current.totalUnits - 1) { goToUnit(unit + 1, 0); }
                 else { stopAutoScroll(); toast("Fin del libro 🎉"); return; }
-            } else {
+            } else if (eink()) {
                 // E-Ink: pasos más grandes y menos refrescos por segundo.
-                int step = Math.max(1, prefs.getInt("autoSpeed", 2)) * (eink() ? 8 : 1);
-                readerScroll.scrollBy(0, step);
+                readerScroll.scrollBy(0, Math.max(1, prefs.getInt("autoSpeed", 2)) * 8);
+            } else {
+                // Suave: acumula fracción de píxel para no dar saltos.
+                autoScrollAccum += Math.max(1, prefs.getInt("autoSpeed", 2)) * 0.55f;
+                int step = (int) autoScrollAccum;
+                if (step > 0) { autoScrollAccum -= step; readerScroll.scrollBy(0, step); }
             }
             handler.postDelayed(this, eink() ? 400 : 50);
         }
@@ -3994,6 +4049,7 @@ public class MainActivity extends Activity {
         addSettingSeek(box, t, "Interlineado", 100, 220, rInt("lineSpacing", 145), "lineSpacing", "%");
         addSettingSeek(box, t, "Márgenes", 6, 56, rInt("margin", 22), "margin", " dp");
         addSettingSeek(box, t, "Espaciado entre letras", -2, 12, rInt("letterSpacing", 0), "letterSpacing", "");
+        addSettingSeek(box, t, "Espaciado entre párrafos (líneas extra)", 0, 3, rInt("paraSpacing", 0), "paraSpacing", "");
         addSettingSeek(box, t, "Intensidad del texto", 55, 100, rInt("textOpacity", 100), "textOpacity", "%");
         addSettingSeek(box, t, "Velocidad desplazamiento automático", 1, 8, prefs.getInt("autoSpeed", 2), "autoSpeed", "");
 
@@ -4328,9 +4384,41 @@ public class MainActivity extends Activity {
         if (!ttsReady || ttsIndex >= ttsChunks.size()) return;
         applyTtsSettings();
         tts.speak(ttsChunks.get(ttsIndex), TextToSpeech.QUEUE_FLUSH, null, "tlf_" + unit + "_" + ttsIndex);
+        highlightTtsChunk();
         updateTtsCenter(true);
     }
+    // Resalta en el lector la parte que se está leyendo y la trae a la vista.
+    private void highlightTtsChunk() {
+        if (!prefs.getBoolean("ttsHighlight", true) || readerText == null
+                || ttsIndex >= ttsChunks.size()) return;
+        try {
+            if (ttsBaseText == null) ttsBaseText = readerText.getText();
+            String base = ttsBaseText.toString();
+            String chunk = ttsChunks.get(ttsIndex).trim();
+            String probe = chunk.length() > 60 ? chunk.substring(0, 60) : chunk;
+            int start = base.indexOf(probe);
+            if (start < 0 && probe.length() > 25) start = base.indexOf(probe.substring(0, 25));
+            if (start < 0) return;
+            int end = Math.min(base.length(), start + Math.max(probe.length(), chunk.length()));
+            SpannableStringBuilder sb = new SpannableStringBuilder(ttsBaseText);
+            Theme t = theme();
+            sb.setSpan(new BackgroundColorSpan(Color.argb(70, Color.red(t.accent),
+                    Color.green(t.accent), Color.blue(t.accent))),
+                    start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            readerText.setText(sb);
+            if (readerScroll != null && readerText.getLayout() != null) {
+                int line = readerText.getLayout().getLineForOffset(start);
+                int y = readerText.getLayout().getLineTop(line);
+                readerScroll.post(() -> readerScroll.smoothScrollTo(0, Math.max(0, y - dp(80))));
+            }
+        } catch (Exception ignored) { }
+    }
+    private void clearTtsHighlight() {
+        if (readerText != null && ttsBaseText != null) readerText.setText(ttsBaseText);
+        ttsBaseText = null;
+    }
     private void pauseTts() {
+        clearTtsHighlight();
         if (tts != null) tts.stop();
         ttsPlaying = false;
         updateTtsCenter(false);
@@ -4349,6 +4437,7 @@ public class MainActivity extends Activity {
         speakTtsChunk();
     }
     private void stopTtsCenter() {
+        clearTtsHighlight();
         ttsPlaying = false;
         handler.removeCallbacks(ttsSleepRunnable);
         if (tts != null) tts.stop();
@@ -4439,6 +4528,16 @@ public class MainActivity extends Activity {
         autoNext.setChecked(prefs.getBoolean("ttsAutoNext", true));
         autoNext.setOnCheckedChangeListener((v, c) -> prefs.edit().putBoolean("ttsAutoNext", c).apply());
         box.addView(autoNext, lpMatch());
+        CheckBox hl = check();
+        hl.setMinHeight(dp(48));
+        hl.setText("Resaltar en el lector lo que se está leyendo");
+        hl.setTextColor(t.text);
+        hl.setChecked(prefs.getBoolean("ttsHighlight", true));
+        hl.setOnCheckedChangeListener((v, c) -> {
+            prefs.edit().putBoolean("ttsHighlight", c).apply();
+            if (!c) clearTtsHighlight(); else highlightTtsChunk();
+        });
+        box.addView(hl, lpMatch());
 
         Button voiceBtn = btn("🗣 Elegir voz del teléfono", t.surface, t.text);
         voiceBtn.setOnClickListener(v -> pickTtsVoice());

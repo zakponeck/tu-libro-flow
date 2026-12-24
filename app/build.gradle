@@ -6,8 +6,12 @@ android {
         applicationId 'com.zakponeck.tulibroflow'
         minSdk 24
         targetSdk 35
-        versionCode 13
-        versionName '1.4.7'
+        // Arquitecturas: un solo APK universal. Sin código nativo propio,
+        // pero se declara la lista completa para que instale igual en
+        // arm64-v8a, armeabi-v7a, x86_64 y x86 (teléfono/tablet/TV/E-Ink).
+        ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86' }
+        versionCode 14
+        versionName '1.5.0'
     }
     signingConfigs {
         consistente {
@@ -28,6 +32,7 @@ android {
     // Universal: sin código nativo propio ni splits por arquitectura;
     // un solo APK para ARM/x86, 32/64 bits y páginas de 16 KB.
     packaging { jniLibs { useLegacyPackaging = false } }
+    splits { abi { enable false } } // universal, sin APK por arquitectura
 }
 dependencies {
     implementation files('libs/junrar-8.1.2.jar', 'libs/slf4j-api-2.0.17.jar')
