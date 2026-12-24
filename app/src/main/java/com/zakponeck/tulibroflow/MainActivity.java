@@ -260,6 +260,7 @@ public class MainActivity extends Activity {
     private final List<Bookmark> bookmarks = new CopyOnWriteArrayList<>();
     private final List<Highlight> highlights = new CopyOnWriteArrayList<>();
     private boolean openingBook = false;
+    private volatile boolean destruida = false;
     private Runnable pendingSearch;
     // Caché de portadas con techo: en teléfonos con mucha RAM no crece sin
     // límite y en equipos modestos no se come la memoria del lector.
@@ -508,7 +509,7 @@ public class MainActivity extends Activity {
     }
     private String appVersion() {
         try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
-        catch (Exception e) { return "1.4.6"; }
+        catch (Exception e) { return "1.4.7"; }
     }
     // String.join es API 26; esto mantiene Android 7 (API 24) sin desugar extra.
     private static String joinParts(List<String> parts, String sep) {
@@ -628,6 +629,7 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        destruida = true;
         // Nada pendiente debe dispararse sobre una pantalla ya cerrada:
         // escaneo, búsqueda, guardado, temporizador TTS ni redibujo.
         handler.removeCallbacksAndMessages(null);
@@ -968,6 +970,8 @@ public class MainActivity extends Activity {
 
     private Toast currentToast;
     private void toast(String s) {
+        // Un hilo que termina tras cerrar no debe avisar sobre pantalla muerta.
+        if (destruida || isFinishing()) return;
         // Un aviso nuevo reemplaza al anterior: sin cola de mensajes viejos.
         if (currentToast != null) currentToast.cancel();
         currentToast = Toast.makeText(this, s, Toast.LENGTH_LONG);
@@ -1028,6 +1032,7 @@ public class MainActivity extends Activity {
 
     // ---------- Biblioteca ----------
     private void showLibrary() {
+        if (destruida) return;
         current = null;
         Theme t = theme();
         applyWindow(t);
@@ -2571,6 +2576,7 @@ public class MainActivity extends Activity {
             }
             final int okF = ok; final Book lastF = last; final String err = errors.toString();
             handler.post(() -> {
+                if (destruida || isFinishing()) { saveData(); return; }
                 saveData();
                 if (openAfter && lastF != null && okF == 1) openBook(lastF);
                 else {
@@ -2678,7 +2684,8 @@ public class MainActivity extends Activity {
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
             int sample = 1;
-            while (o.outWidth / (sample * 2) >= 480) sample *= 2;
+            // Ancho y alto: una portada altísima no debe decodificarse entera.
+            while (o.outWidth / (sample * 2) >= 480 || o.outHeight / (sample * 2) >= 720) sample *= 2;
             o.inJustDecodeBounds = false; o.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
             if (bmp == null) return;
@@ -3620,13 +3627,30 @@ public class MainActivity extends Activity {
                         o.inJustDecodeBounds = true;
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
                         int sample = 1;
-                        while (o.outWidth / (sample * 2) >= targetW) sample *= 2;
+                        // Techo también de alto (como PDF): página de cómic
+                        // altísima no agota la memoria al decodificar.
+                        while (o.outWidth / (sample * 2) >= targetW
+                                || o.outHeight / (sample * 2) >= targetW * 3) sample *= 2;
                         o.inJustDecodeBounds = false; o.inSampleSize = sample;
                         if (gray || lowRam()) o.inPreferredConfig = Bitmap.Config.RGB_565;
                         bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
                         if (dbl && page + 1 < cbzEntries.size() && bmp != null) {
                             byte[] b2 = readComicEntry(b, bookFile(b), cbzEntries.get(page + 1), 24 * 1024 * 1024);
-                            Bitmap second = b2 == null ? null : BitmapFactory.decodeByteArray(b2, 0, b2.length, o);
+                            // La segunda página muestrea con SUS medidas: reusar
+                            // las opciones de la primera podía decodificarla
+                            // gigante si era mucho mayor que ella.
+                            Bitmap second = null;
+                            if (b2 != null) {
+                                BitmapFactory.Options o2 = new BitmapFactory.Options();
+                                o2.inJustDecodeBounds = true;
+                                BitmapFactory.decodeByteArray(b2, 0, b2.length, o2);
+                                int s2 = 1;
+                                while (o2.outWidth / (s2 * 2) >= targetW
+                                        || o2.outHeight / (s2 * 2) >= targetW * 3) s2 *= 2;
+                                o2.inJustDecodeBounds = false; o2.inSampleSize = s2;
+                                if (gray || lowRam()) o2.inPreferredConfig = Bitmap.Config.RGB_565;
+                                second = BitmapFactory.decodeByteArray(b2, 0, b2.length, o2);
+                            }
                             if (second != null) {
                                 int h = Math.max(bmp.getHeight(), second.getHeight());
                                 Bitmap both = Bitmap.createBitmap(bmp.getWidth() + second.getWidth(), h, Bitmap.Config.ARGB_8888);
@@ -4901,7 +4925,8 @@ public class MainActivity extends Activity {
             int avail = Math.max(dp(200), getResources().getDisplayMetrics().widthPixels
                     - readerSidePaddingPx() * 2 - dp(8));
             int sample = 1;
-            while (o.outWidth / (sample * 2) >= avail) sample *= 2;
+            while (o.outWidth / (sample * 2) >= avail
+                    || o.outHeight / (sample * 2) >= avail * 3) sample *= 2;
             o.inJustDecodeBounds = false; o.inSampleSize = sample;
             Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, o);
             if (bmp == null) return null;

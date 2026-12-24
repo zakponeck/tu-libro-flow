@@ -4,6 +4,10 @@ Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)
 
 Código original desde cero (Java; única librería externa: junrar para RAR, ver `docs/LICENCIAS.md`). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
+## Funciones v1.4.7
+
+- **v1.4.7 (pulido):** portadas, páginas de cómic (incluida la segunda en doble página, con su propio muestreo) e imágenes EPUB con techo de alto al decodificar, para que una imagen altísima no agote la memoria; importar/escanear que termina tras cerrar ya no muestra avisos ni diálogos sobre la pantalla cerrada. Créditos de zakponeck (vargvikernes05@gmail.com) en Ajustes.
+
 ## Funciones v1.4.6
 
 - **Formatos:** EPUB, PDF, TXT, CBZ, CBR/RAR5, DOCX, ODT, RTF, MOBI (sin DRM), FB2, HTML y Markdown, sin conexión. Los libros importados se guardan dentro de la app.
