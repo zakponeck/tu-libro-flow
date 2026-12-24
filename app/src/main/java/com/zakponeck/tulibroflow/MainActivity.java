@@ -1146,11 +1146,13 @@ public class MainActivity extends Activity {
         chipsScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
-        java.util.LinkedHashSet<String> fset = new java.util.LinkedHashSet<>(java.util.Arrays.asList("Todos", "★ Favoritos", "Quiero leer", "Leyendo", "Pausados", "EPUB", "PDF", "TXT", "Cómics", "DOCX", "MOBI", "Terminados"));
+        java.util.LinkedHashSet<String> fset = new java.util.LinkedHashSet<>(java.util.Arrays.asList("Todos", "★ Favoritos", "Quiero leer", "Leyendo", "Pausados", "EPUB", "PDF", "TXT", "Cómics", "DOCX", "MOBI", "Terminados", "⚡ Sin terminar", "⚡ Sin empezar", "⚡ Terminados"));
         boolean anyHidden = false;
         for (Book bk : books) {
             if (bk.hidden) anyHidden = true;
             if (!bk.hidden && !bk.collection.isEmpty()) fset.add("📁 " + bk.collection);
+            if (!bk.hidden && !bk.tags.isEmpty())
+                for (String tg : bk.tags.split(",")) if (!tg.trim().isEmpty()) fset.add("🏷 " + tg.trim());
         }
         if (anyHidden) fset.add("🔒 Privados");
         String[] filters = fset.toArray(new String[0]);
@@ -1243,6 +1245,11 @@ public class MainActivity extends Activity {
                     || filter.equals("DOCX") || filter.equals("MOBI"))
                     && !b.format.equals(filter)) continue;
             if (filter.startsWith("📁 ") && !b.collection.equals(filter.substring(3))) continue;
+            if (filter.startsWith("🏷 ") && !(" " + b.tags.replace(",", " ") + " ")
+                    .contains(" " + filter.substring(3) + " ")) continue;
+            if (filter.equals("⚡ Sin terminar") && (b.finished || b.progress <= 0.01)) continue;
+            if (filter.equals("⚡ Sin empezar") && b.progress > 0.01) continue;
+            if (filter.equals("⚡ Terminados") && !b.finished) continue;
             if (!q.isEmpty() && !searchText(b).contains(q)) continue;
             out.add(b);
         }
@@ -2964,21 +2971,7 @@ public class MainActivity extends Activity {
         return s.trim();
     }
 
-    private String decodeEntities(String s) {
-        s = s.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<")
-                .replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
-                .replace("&mdash;", "—").replace("&ndash;", "–").replace("&hellip;", "…")
-                .replace("&laquo;", "«").replace("&raquo;", "»");
-        Matcher m = Pattern.compile("&#(\\d+);").matcher(s);
-        StringBuffer sb = new StringBuffer();
-        while (m.find()) {
-            int code;
-            try { code = Integer.parseInt(m.group(1)); } catch (Exception e) { code = 32; }
-            m.appendReplacement(sb, Matcher.quoteReplacement(String.valueOf((char) code)));
-        }
-        m.appendTail(sb);
-        return sb.toString();
-    }
+    private String decodeEntities(String s) { return HtmlEntities.decode(s); }
 
     private List<String[]> parseTxt(File f) throws Exception {
         byte[] bytes;
@@ -3365,15 +3358,25 @@ public class MainActivity extends Activity {
 
         applySystemInsets(root);
         int warm = rInt("warmFilter", 0);
-        if (warm > 0 && !eink()) {
+        boolean rulerOn = rBool("readingRuler", false) && !isPageFormat(current);
+        if ((warm > 0 && !eink()) || rulerOn) {
             FrameLayout wrap = new FrameLayout(this);
             wrap.addView(root, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             View overlay = new View(this);
             overlay.setBackgroundColor(Color.argb(Math.min(110, warm * 3), 255, 140, 0));
             overlay.setClickable(false);
-            wrap.addView(overlay, new FrameLayout.LayoutParams(
+            if (warm > 0 && !eink()) wrap.addView(overlay, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            if (rulerOn) {
+                View band = new View(this);
+                band.setBackgroundColor(Color.argb(46, Color.red(t.accent), Color.green(t.accent), Color.blue(t.accent)));
+                band.setClickable(false);
+                FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, dp(54));
+                blp.gravity = Gravity.CENTER_VERTICAL;
+                wrap.addView(band, blp);
+            }
             setContentView(wrap);
         } else {
             setContentView(root);
@@ -3590,6 +3593,20 @@ public class MainActivity extends Activity {
         }
     }
 
+    private CharSequence maybeBionic(CharSequence text) {
+        if (!rBool("bionic", false) || text == null || text.length() == 0) return text;
+        SpannableStringBuilder sb = new SpannableStringBuilder(text);
+        String plain = text.toString();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("[\\p{L}\\p{N}]+").matcher(plain);
+        int count = 0;
+        while (m.find() && count++ < 20000) {
+            int len = m.end() - m.start();
+            int boldLen = Math.max(1, (int) Math.ceil(len * 0.45));
+            sb.setSpan(new StyleSpan(Typeface.BOLD), m.start(), m.start() + boldLen,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return sb;
+    }
     private void renderUnit(double ratio) {
         ttsBaseText = null;
         Theme t = theme();
@@ -3626,7 +3643,7 @@ public class MainActivity extends Activity {
                             unit < chapterHrefs.size() ? chapterHrefs.get(unit) : "");
                     richCacheKey = key;
                 }
-                readerText.setText(richCache);
+                readerText.setText(maybeBionic(richCache));
             } else {
                 String body = chapterTexts.get(unit);
                 int para = Math.max(0, Math.min(3, rInt("paraSpacing", 0)));
@@ -3635,7 +3652,7 @@ public class MainActivity extends Activity {
                     for (int i = 0; i < para; i++) extra.append("\n");
                     body = body.replace("\n\n", extra.toString());
                 }
-                readerText.setText((title.isEmpty() ? "" : title + "\n\n") + body);
+                readerText.setText(maybeBionic((title.isEmpty() ? "" : title + "\n\n") + body));
             }
             readerScroll.post(() -> {
                 int max = readerText.getHeight() - readerScroll.getHeight();
@@ -3771,6 +3788,7 @@ public class MainActivity extends Activity {
             pm.getMenu().add(autoScrolling ? "⏸ Detener desplazamiento automático" : "⏩ Desplazamiento automático");
             pm.getMenu().add("↗ Compartir fragmento");
         }
+        if (current.format.equals("PDF")) pm.getMenu().add("📄 Texto del PDF (buscar / copiar)");
         pm.getMenu().add("🔖 Marcadores");
         if (!isPageFormat(current)) {
             pm.getMenu().add("🖍 Subrayar selección");
@@ -3790,6 +3808,7 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🔍")) searchInBook();
             else if (s.contains("desplazamiento")) toggleAutoScroll();
             else if (s.startsWith("↗")) shareExcerpt();
+            else if (s.startsWith("📄")) pdfTextDialog();
             else if (s.startsWith("🔖")) showBookmarks();
             else if (s.contains("Subrayar")) addHighlight();
             else if (s.contains("Diccionario")) dictionarySelection();
@@ -3809,6 +3828,60 @@ public class MainActivity extends Activity {
         pm.show();
     }
 
+    private void pdfTextDialog() {
+        toast("Extrayendo texto del PDF…");
+        new Thread(() -> {
+            String text = "";
+            try {
+                File f = bookFile(current);
+                byte[] bytes;
+                try (InputStream in = new FileInputStream(f)) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n);
+                        if (out.size() > 64 * 1024 * 1024) break; }
+                    bytes = out.toByteArray();
+                }
+                text = PdfText.extract(bytes, 400000);
+            } catch (Exception ignored) { }
+            final String ft = text;
+            handler.post(() -> {
+                if (ft.trim().length() < 40) {
+                    toast("Este PDF no trae texto extraíble (escaneado o fuente propia). Sin OCR no se puede leer como texto.");
+                    return;
+                }
+                EditText q = input(); q.setHint("Buscar en el texto del PDF…");
+                TextView tvw = tv(ft, 15, theme().text, false);
+                tvw.setTextIsSelectable(true); tvw.setPadding(dp(18), dp(10), dp(18), dp(18));
+                ScrollView sv = new ScrollView(this); sv.addView(tvw);
+                LinearLayout box = new LinearLayout(this);
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.addView(q, lpMatch()); box.addView(sv,
+                        lp(LinearLayout.LayoutParams.MATCH_PARENT, dp(420)));
+                q.addTextChangedListener(new TextWatcher() {
+                    public void beforeTextChanged(CharSequence a, int b, int c, int d) { }
+                    public void onTextChanged(CharSequence a, int b, int c, int d) { }
+                    public void afterTextChanged(Editable e) {
+                        String needle = e.toString().trim();
+                        if (needle.isEmpty()) { tvw.setText(ft); return; }
+                        SpannableStringBuilder sb = new SpannableStringBuilder(ft);
+                        String low = ft.toLowerCase(Locale.ROOT), nlow = needle.toLowerCase(Locale.ROOT);
+                        int idx = 0, hits = 0;
+                        while ((idx = low.indexOf(nlow, idx)) >= 0 && hits < 500) {
+                            sb.setSpan(new BackgroundColorSpan(Color.argb(120, 255, 213, 79)),
+                                    idx, idx + needle.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                            idx += needle.length(); hits++;
+                        }
+                        tvw.setText(sb);
+                        if (hits > 0) toast(hits + " coincidencia(s)");
+                    }
+                });
+                new AlertDialog.Builder(this, dialogThemeRes())
+                        .setTitle("📄 Texto del PDF (" + ft.length() + " caracteres)")
+                        .setView(box).setNegativeButton("Cerrar", null).show();
+            });
+        }).start();
+    }
     private void showChapters() {
         String[] items = new String[chapterTitles.size()];
         for (int i = 0; i < items.length; i++)
@@ -4070,6 +4143,16 @@ public class MainActivity extends Activity {
         bold.setChecked(rBool("boldText", false));
         bold.setOnCheckedChangeListener((v, checked) -> { putRBool("boldText", checked); applyTextSettings(); });
         box.addView(bold, lpMatch());
+        CheckBox bionic = check(); bionic.setMinHeight(dp(48));
+        bionic.setText("Lectura rápida (bionic: negrita al inicio de cada palabra)");
+        bionic.setTextColor(t.text); bionic.setChecked(rBool("bionic", false));
+        bionic.setOnCheckedChangeListener((v, checked) -> putRBool("bionic", checked));
+        box.addView(bionic, lpMatch());
+        CheckBox ruler = check(); ruler.setMinHeight(dp(48));
+        ruler.setText("Regla de lectura (banda para enfocar la línea)");
+        ruler.setTextColor(t.text); ruler.setChecked(rBool("readingRuler", false));
+        ruler.setOnCheckedChangeListener((v, checked) -> putRBool("readingRuler", checked));
+        box.addView(ruler, lpMatch());
         String[] bgNames = {"Liso", "Papel rayado", "Puntos", "Degradado", "Viñeta suave"};
         Button bgBtn = btn("🖼 Fondo del lector: " + bgNames[rInt("bgTexture", 0)], t.surface, t.text);
         bgBtn.setOnClickListener(v -> {
@@ -5168,6 +5251,8 @@ public class MainActivity extends Activity {
     }
 
     private String httpGet(String url, String user, String pass) throws Exception {
+        if (user != null && !user.isEmpty() && !UrlSafety.credentialsAllowed(url))
+            throw new Exception("no mando usuario/contraseña por http:// fuera de tu red local; usa https://");
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(15000); c.setReadTimeout(30000);
         c.setRequestProperty("User-Agent", "TuLibroFlow/1.3");
@@ -5191,7 +5276,7 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(10), dp(22), dp(10));
-        box.addView(tv("Catálogos OPDS gratuitos: pega la URL del catálogo (por ejemplo el de Project Gutenberg o tu servidor Calibre) y descarga EPUB/PDF directo a tu biblioteca.", 14, theme().text, false));
+        box.addView(tv("Catálogos OPDS gratuitos: pega la URL del catálogo (por ejemplo el de Project Gutenberg o tu servidor Calibre) y descarga EPUB/PDF directo a tu biblioteca. Prefiere https://; por http:// el catálogo viaja sin cifrar.", 14, theme().text, false));
         EditText url = input();
         url.setHint("https://…/opds");
         url.setText(prefs.getString("opdsUrl", "https://www.gutenberg.org/ebooks.opds/"));
@@ -5356,6 +5441,10 @@ public class MainActivity extends Activity {
     }
     private void webdavSync(String url, String user, String pass, boolean upload) {
         if (url.isEmpty()) { toast("Pon la URL WebDAV del archivo de respaldo"); return; }
+        if (!user.isEmpty() && !UrlSafety.credentialsAllowed(url)) {
+            toast("⚠ No mando tu usuario/contraseña por http:// fuera de tu red local. Usa https:// (o tu servidor en casa).");
+            return;
+        }
         prefs.edit().putString("webdavUrl", url).putString("webdavUser", user).apply();
         toast(upload ? "Subiendo respaldo a WebDAV…" : "Bajando respaldo de WebDAV…");
         new Thread(() -> {
