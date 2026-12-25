@@ -2163,6 +2163,9 @@ public class MainActivity extends Activity {
         Button vocabBtn = btn("📝 Mi vocabulario", t.surface, t.text);
         vocabBtn.setOnClickListener(v -> showVocabulary());
         box.addView(vocabBtn, optionLp());
+        Button studyBtn = btn("🧠 Herramientas de estudio (resumen, tarjetas, diccionario)", t.surface, t.text);
+        studyBtn.setOnClickListener(v -> studyToolsDialog());
+        box.addView(studyBtn, optionLp());
         Button exportStyle = btn("↗ Exportar personalización", t.surface, t.text);
         exportStyle.setOnClickListener(v -> exportPersonalization());
         box.addView(exportStyle, optionLp());
@@ -2351,6 +2354,207 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Cerrar", null).show();
     }
 
+    // ---------- v1.7: herramientas de estudio offline ----------
+    private String currentChapterText() {
+        if (current == null || isPageFormat(current) || chapterTexts.isEmpty()) return "";
+        int u = Math.max(0, Math.min(unit, chapterTexts.size() - 1));
+        return chapterTexts.get(u);
+    }
+    private void studyToolsDialog() {
+        boolean inBook = current != null && !isPageFormat(current) && !chapterTexts.isEmpty();
+        String[] opts = {
+            inBook ? "🧠 Resumen del capítulo actual" : "🧠 Resumen del capítulo (abre un libro de texto)",
+            inBook ? "🔑 Palabras clave y tiempo del capítulo" : "🔑 Palabras clave (abre un libro de texto)",
+            inBook ? "🏁 Plan para terminar este libro" : "🏁 Plan para terminar (abre un libro de texto)",
+            "🃏 Repasar vocabulario con tarjetas",
+            "📚 Diccionario offline personal (buscar / pegar)",
+            "📝 Mi vocabulario"
+        };
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧠 Herramientas de estudio")
+                .setItems(opts, (d, i) -> {
+                    if (i == 0) chapterSummaryDialog();
+                    else if (i == 1) chapterKeywordsDialog();
+                    else if (i == 2) finishPlanDialog();
+                    else if (i == 3) flashcardDialog(-1);
+                    else if (i == 4) offlineDictionaryDialog();
+                    else showVocabulary();
+                }).show();
+    }
+    private void chapterSummaryDialog() {
+        String text = currentChapterText();
+        if (text.trim().length() < 200) {
+            toast("Abre un capítulo con texto para resumirlo sin conexión");
+            return;
+        }
+        String title = unit >= 0 && unit < chapterTitles.size() ? chapterTitles.get(unit) : "Capítulo";
+        String summary = ReadingTools.extractiveSummary(text, 6);
+        if (summary.isEmpty()) { toast("Este capítulo no trae frases resumibles"); return; }
+        List<String> keys = ReadingTools.keywords(text, 10);
+        int wpm = Math.max(60, prefs.getInt("wordsPerMinute", 200));
+        String msg = "Resumen extractivo offline: frases reales elegidas del capítulo, sin inventar texto.\n\n"
+                + summary
+                + (keys.isEmpty() ? "" : "\n\n🔑 " + ReadingTools.join(keys, " · "))
+                + "\n\n⏱ Capítulo: " + ReadingTools.wordCount(text) + " palabras · unos "
+                + ReadingTools.readingMinutes(text, wpm) + " min a " + wpm + " palabras/min.";
+        TextView body = tv(msg, 15, theme().text, false);
+        body.setTextIsSelectable(true); body.setPadding(dp(18), dp(10), dp(18), dp(18));
+        ScrollView sv = new ScrollView(this); sv.addView(body);
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧠 " + title).setView(sv)
+                .setPositiveButton("Compartir resumen", (d, i) -> {
+                    Intent in = new Intent(Intent.ACTION_SEND);
+                    in.setType("text/plain");
+                    in.putExtra(Intent.EXTRA_SUBJECT, "Resumen — " + current.title);
+                    in.putExtra(Intent.EXTRA_TEXT, current.title + " · " + title + "\n\n" + summary);
+                    startActivity(Intent.createChooser(in, "Compartir resumen"));
+                })
+                .setNeutralButton("Guardar como subrayado", (d, i) -> {
+                    Highlight h = new Highlight();
+                    h.bookId = current.id; h.unit = unit;
+                    h.text = summary.length() > 900 ? summary.substring(0, 900) : summary;
+                    h.note = "Resumen extractivo offline del capítulo";
+                    h.category = "Resumen"; h.color = "Verde"; h.style = "Fondo";
+                    highlights.add(h); saveData();
+                    toast("✓ Resumen guardado en subrayados");
+                })
+                .setNegativeButton("Cerrar", null).show();
+    }
+    private void chapterKeywordsDialog() {
+        String text = currentChapterText();
+        if (text.trim().length() < 100) { toast("Abre un capítulo con texto primero"); return; }
+        List<String> keys = ReadingTools.keywords(text, 18);
+        int wpm = Math.max(60, prefs.getInt("wordsPerMinute", 200));
+        StringBuilder all = new StringBuilder();
+        for (String c : chapterTexts) all.append(c).append('\n');
+        String msg = "Palabras clave del capítulo:\n"
+                + (keys.isEmpty() ? "(sin palabras repetidas suficientes)" : ReadingTools.join(keys, "\n"))
+                + "\n\n⏱ Capítulo: " + ReadingTools.wordCount(text) + " palabras · "
+                + ReadingTools.readingMinutes(text, wpm) + " min"
+                + "\n⏱ Libro completo: " + ReadingTools.wordCount(all.toString()) + " palabras · "
+                + ReadingTools.readingMinutes(all.toString(), wpm) + " min a " + wpm + " palabras/min.";
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔑 Palabras clave y tiempo")
+                .setMessage(msg).setPositiveButton("Cerrar", null).show();
+    }
+    private void finishPlanDialog() {
+        if (current == null || isPageFormat(current) || chapterTexts.isEmpty()) {
+            toast("Abre un libro de texto para calcular tu plan");
+            return;
+        }
+        EditText days = input();
+        days.setHint("¿En cuántos días quieres terminarlo? Ej. 7");
+        days.setInputType(InputType.TYPE_CLASS_NUMBER);
+        days.setText(String.valueOf(prefs.getInt("finishPlanDays", 7)));
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🏁 Plan para terminar")
+                .setView(days)
+                .setPositiveButton("Calcular", (d, i) -> {
+                    int n;
+                    try { n = Integer.parseInt(days.getText().toString().trim()); }
+                    catch (Exception e) { n = 7; }
+                    n = Math.max(1, Math.min(365, n));
+                    prefs.edit().putInt("finishPlanDays", n).apply();
+                    int remainingWords = 0;
+                    for (int c = Math.max(0, unit); c < chapterTexts.size(); c++) {
+                        int w = ReadingTools.wordCount(chapterTexts.get(c));
+                        if (c == unit) w = (int) Math.round(w * (1.0 - Math.max(0, Math.min(1, current.unitRatio))));
+                        remainingWords += w;
+                    }
+                    int remainingUnits = Math.max(0, chapterTexts.size() - Math.max(0, unit));
+                    int wpm = Math.max(60, prefs.getInt("wordsPerMinute", 200));
+                    String plan = ReadingTools.finishPlan(remainingWords, remainingUnits, n, wpm, "capítulos");
+                    new AlertDialog.Builder(this, dialogThemeRes())
+                            .setTitle("🏁 " + current.title).setMessage(plan)
+                            .setPositiveButton("Compartir plan", (d2, j) -> {
+                                Intent in = new Intent(Intent.ACTION_SEND);
+                                in.setType("text/plain");
+                                in.putExtra(Intent.EXTRA_TEXT, "Mi plan — " + current.title + "\n" + plan);
+                                startActivity(Intent.createChooser(in, "Compartir plan"));
+                            })
+                            .setNegativeButton("Cerrar", null).show();
+                })
+                .setNegativeButton("Cancelar", null).show();
+    }
+    private void flashcardDialog(int avoid) {
+        JSONArray a = vocabulary();
+        if (a.length() == 0) {
+            toast("Guarda palabras en Mi vocabulario para repasarlas con tarjetas");
+            return;
+        }
+        int[] seen = new int[a.length()], wrong = new int[a.length()];
+        for (int i = 0; i < a.length(); i++) {
+            JSONObject o = a.optJSONObject(i);
+            if (o != null) { seen[i] = o.optInt("seen", 0); wrong[i] = o.optInt("wrong", 0); }
+        }
+        int idx = ReadingTools.nextFlashcard(a.length(), seen, wrong, avoid);
+        JSONObject o = a.optJSONObject(idx);
+        if (o == null) return;
+        String answer = (o.optString("note").isEmpty() ? "(sin nota tuya)" : o.optString("note"))
+                + (o.optString("context").isEmpty() ? "" : "\n\n«" + o.optString("context") + "»")
+                + (o.optString("book").isEmpty() ? "" : "\n— " + o.optString("book"));
+        new AlertDialog.Builder(this, dialogThemeRes())
+                .setTitle("🃏 Tarjeta " + (idx + 1) + "/" + a.length())
+                .setMessage("¿Qué significa?\n\n" + o.optString("word"))
+                .setPositiveButton("Ver respuesta", (d, i) ->
+                    new AlertDialog.Builder(this, dialogThemeRes())
+                            .setTitle("🃏 " + o.optString("word")).setMessage(answer)
+                            .setPositiveButton("✓ La sabía", (d2, j) -> {
+                                try { o.put("seen", o.optInt("seen", 0) + 1); } catch (Exception ignored) { }
+                                saveVocabulary(a); flashcardDialog(idx);
+                            })
+                            .setNegativeButton("✗ Repasar más", (d2, j) -> {
+                                try {
+                                    o.put("seen", o.optInt("seen", 0) + 1);
+                                    o.put("wrong", o.optInt("wrong", 0) + 1);
+                                } catch (Exception ignored) { }
+                                saveVocabulary(a); flashcardDialog(idx);
+                            })
+                            .setNeutralButton("Cerrar", null).show())
+                .setNegativeButton("Cerrar", null).show();
+    }
+    private void offlineDictionaryDialog() {
+        String raw = prefs.getString("offlineDict", "");
+        Map<String, String> dict = ReadingTools.parseDictionary(raw, 20000);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(8), dp(18), dp(8));
+        box.addView(tv("Diccionario tuyo sin conexión: " + dict.size() + " entradas guardadas.\n"
+                + "Pega líneas como: palabra: definición  (también palabra<TAB>definición). "
+                + "Se guarda solo en tu teléfono.", 13, theme().muted, false));
+        EditText query = input(); query.setHint("Buscar palabra…");
+        box.addView(query, lpMatch());
+        TextView result = tv("", 15, theme().text, false);
+        result.setTextIsSelectable(true);
+        box.addView(result, lpMatch());
+        EditText paste = input();
+        paste.setHint("Pegar diccionario nuevo (reemplaza el anterior)");
+        paste.setMinLines(4);
+        box.addView(paste, lpMatch());
+        query.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(Editable e) {
+                List<String> hits = ReadingTools.searchDictionary(dict, e.toString(), 12);
+                result.setText(e.toString().trim().isEmpty() ? ""
+                        : hits.isEmpty() ? "Sin resultados en tu diccionario offline."
+                        : ReadingTools.join(hits, "\n\n"));
+            }
+        });
+        ScrollView sv = new ScrollView(this); sv.addView(box);
+        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📚 Diccionario offline personal")
+                .setView(sv)
+                .setPositiveButton("Guardar diccionario pegado", (d, i) -> {
+                    String next = paste.getText().toString();
+                    Map<String, String> parsed = ReadingTools.parseDictionary(next, 20000);
+                    if (parsed.isEmpty()) { toast("No se reconoció ninguna línea palabra: definición"); return; }
+                    if (next.length() > 1500000) { toast("Diccionario demasiado grande para guardar aquí"); return; }
+                    prefs.edit().putString("offlineDict", next).apply();
+                    toast("✓ Diccionario offline guardado: " + parsed.size() + " entradas");
+                })
+                .setNeutralButton("Borrar diccionario", (d, i) -> {
+                    prefs.edit().remove("offlineDict").apply();
+                    toast("Diccionario offline borrado");
+                })
+                .setNegativeButton("Cerrar", null).show();
+    }
+
     // Exportar/importar personalización (sin PIN ni datos de libros).
     private static final String[] STYLE_KEYS = {
         "theme", "customTheme", "customBg", "customSurface", "customText", "customAccent",
@@ -2424,6 +2628,7 @@ public class MainActivity extends Activity {
         pm.getMenu().add("🎨 Tema personalizado");
         pm.getMenu().add("🎛 Perfiles de lectura");
         pm.getMenu().add("📝 Mi vocabulario");
+        pm.getMenu().add("🧠 Herramientas de estudio");
         pm.getMenu().add("↗ Exportar personalización");
         pm.getMenu().add("ℹ Acerca de");
         pm.setOnMenuItemClickListener(item -> {
@@ -2446,6 +2651,7 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🧹")) showDuplicates();
             else if (s.startsWith("🎛")) pickReadingProfile(false);
             else if (s.startsWith("📝")) showVocabulary();
+            else if (s.startsWith("🧠")) studyToolsDialog();
             else if (s.startsWith("↗")) exportPersonalization();
             else about();
             return true;
@@ -3798,6 +4004,7 @@ public class MainActivity extends Activity {
         pm.getMenu().add("🎨 Tema: " + theme().name);
         pm.getMenu().add("🎛 Perfil de lectura");
         pm.getMenu().add("📝 Mi vocabulario");
+        pm.getMenu().add("🧠 Herramientas de estudio");
         pm.getMenu().add("⛶ Pantalla completa");
         pm.getMenu().add(current.finished ? "Marcar como no terminado" : "✓ Marcar terminado");
         pm.getMenu().add("ℹ Información del libro");
@@ -3816,6 +4023,7 @@ public class MainActivity extends Activity {
             else if (s.startsWith("🎨")) pickTheme(() -> { saveReaderPosition(); showReader(); });
             else if (s.startsWith("🎛")) pickReadingProfile(true);
             else if (s.startsWith("📝")) showVocabulary();
+            else if (s.startsWith("🧠")) studyToolsDialog();
             else if (s.startsWith("⛶")) toggleFullscreen();
             else if (s.contains("terminado")) {
                 current.finished = !current.finished;

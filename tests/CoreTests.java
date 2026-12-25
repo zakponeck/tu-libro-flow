@@ -24,6 +24,20 @@ public class CoreTests{
   pdf.write(bos.toByteArray()); pdf.write("\nendstream endobj".getBytes(StandardCharsets.US_ASCII));
   String txt=(String)call("PdfText","extract",new Class[]{byte[].class,int.class},pdf.toByteArray(),100000);
   n++; if(!txt.contains("Hola mundo")||!txt.contains("Segunda linea")) throw new AssertionError("pdf text: "+txt);
+  String chapter="La lectura diaria fortalece la memoria y la memoria ayuda a estudiar mejor cada dia. "+
+   "El estudio constante convierte la lectura en habito y el habito mejora la memoria. "+
+   "Una frase sin relacion habla del clima y de las nubes del cielo azul. "+
+   "Por eso la lectura y el estudio diario son la base para aprender derecho y memoria.";
+  String summary=(String)call("ReadingTools","extractiveSummary",new Class[]{String.class,int.class},chapter,2);
+  n++; if(!summary.contains("lectura")||summary.length()>=chapter.length()) throw new AssertionError("resumen: "+summary);
+  eq(call("ReadingTools","readingMinutes",new Class[]{String.class,int.class},"uno dos tres cuatro cinco",60),1,"minutos lectura");
+  String plan=(String)call("ReadingTools","finishPlan",new Class[]{int.class,int.class,int.class,int.class,String.class},1400,14,7,200,"capítulos");
+  n++; if(!plan.contains("Tiempo estimado: 7 min")||!plan.contains("2.0")) throw new AssertionError("plan: "+plan);
+  java.util.Map dict=(java.util.Map)call("ReadingTools","parseDictionary",new Class[]{String.class,int.class},"amparo: proteccion constitucional\nhabeas corpus\trecurso de libertad",100);
+  eq(dict.size(),2,"diccionario entradas");
+  java.util.List hits=(java.util.List)call("ReadingTools","searchDictionary",new Class[]{java.util.Map.class,String.class,int.class},dict,"amp",5);
+  n++; if(hits.isEmpty()||!String.valueOf(hits.get(0)).contains("amparo")) throw new AssertionError("diccionario busqueda");
+  eq(call("ReadingTools","nextFlashcard",new Class[]{int.class,int[].class,int[].class,int.class},3,new int[]{5,0,5},new int[]{0,0,4},-1),1,"tarjeta no vista primero");
   System.out.println("CoreTests OK ("+n+" pruebas)");
  }
 }

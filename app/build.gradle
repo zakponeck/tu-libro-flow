@@ -10,8 +10,8 @@ android {
         // pero se declara la lista completa para que instale igual en
         // arm64-v8a, armeabi-v7a, x86_64 y x86 (teléfono/tablet/TV/E-Ink).
         ndk { abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86' }
-        versionCode 15
-        versionName '1.6.0'
+        versionCode 16
+        versionName '1.7.0'
     }
     signingConfigs {
         consistente {
