@@ -99,8 +99,12 @@ import java.net.URL;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import java.text.Normalizer;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -639,6 +643,7 @@ public class MainActivity extends Activity {
         // Nada pendiente debe dispararse sobre una pantalla ya cerrada:
         // escaneo, búsqueda, guardado, temporizador TTS ni redibujo.
         handler.removeCallbacksAndMessages(null);
+        dlgCerrando = 0; dlgCola.clear();
         if (currentToast != null) { currentToast.cancel(); currentToast = null; }
         flushSaveData();
         saveExecutor.shutdown();
@@ -902,6 +907,97 @@ public class MainActivity extends Activity {
         if (prefs == null) return R.style.DialogLight;
         if (eink()) return R.style.DialogEink;
         return darkTheme(theme()) ? R.style.DialogDark : R.style.DialogLight;
+    }
+
+    // ---------- Compuerta de diálogos ----------
+    // Antes cada diálogo abría el siguiente dentro del mismo toque, con el
+    // anterior aún cerrándose, y un doble toque rápido podía disparar la
+    // acción dos veces o abrir dos diálogos encimados; un resultado tardío
+    // (hilo de fondo) también podía intentar abrir sobre pantalla muerta.
+    // Ahora: una sola acción por diálogo, encadenada a que el cierre
+    // termine, aperturas en cola mientras otro se cierra y guardia de
+    // actividad destruida. Aplica a los 57 sitios vía dlg().
+    private int dlgCerrando = 0;
+    private final ArrayDeque<Runnable> dlgCola = new ArrayDeque<>();
+
+    private DlgBuilder dlg() { return new DlgBuilder(); }
+
+    private void dlgEmpiezaCierre(Runnable accion) {
+        dlgCerrando++;
+        if (accion != null) dlgCola.addLast(accion);
+        handler.postDelayed(() -> {
+            if (dlgCerrando > 0) dlgCerrando--;
+            if (dlgCerrando > 0) return;
+            java.util.List<Runnable> listas = new ArrayList<>(dlgCola);
+            dlgCola.clear();
+            for (Runnable r : listas) if (!destruida && !isFinishing()) r.run();
+        }, 180);
+    }
+
+    private class DlgBuilder extends AlertDialog.Builder {
+        private boolean accionDisparada = false;
+        private boolean cierreNotificado = false;
+        private android.content.DialogInterface.OnDismissListener extraDismiss;
+
+        DlgBuilder() { super(MainActivity.this, dialogThemeRes()); }
+
+        @Override public DlgBuilder setOnDismissListener(
+                android.content.DialogInterface.OnDismissListener listener) {
+            extraDismiss = listener; return this;
+        }
+        // La cadena conserva el tipo propio: si setTitle devolviera
+        // AlertDialog.Builder, el .show() final perdería la compuerta.
+        @Override public DlgBuilder setTitle(CharSequence title) { super.setTitle(title); return this; }
+        @Override public DlgBuilder setMessage(CharSequence message) { super.setMessage(message); return this; }
+        @Override public DlgBuilder setView(View view) { super.setView(view); return this; }
+
+        private android.content.DialogInterface.OnClickListener envolver(
+                android.content.DialogInterface.OnClickListener listener) {
+            return (d, which) -> {
+                if (accionDisparada) return;
+                accionDisparada = true;
+                if (!cierreNotificado) {
+                    cierreNotificado = true;
+                    dlgEmpiezaCierre(listener == null ? null : () -> listener.onClick(d, which));
+                }
+            };
+        }
+        @Override public DlgBuilder setPositiveButton(CharSequence text,
+                android.content.DialogInterface.OnClickListener listener) {
+            super.setPositiveButton(text, envolver(listener)); return this;
+        }
+        @Override public DlgBuilder setNegativeButton(CharSequence text,
+                android.content.DialogInterface.OnClickListener listener) {
+            super.setNegativeButton(text, envolver(listener)); return this;
+        }
+        @Override public DlgBuilder setNeutralButton(CharSequence text,
+                android.content.DialogInterface.OnClickListener listener) {
+            super.setNeutralButton(text, envolver(listener)); return this;
+        }
+        @Override public DlgBuilder setItems(CharSequence[] items,
+                android.content.DialogInterface.OnClickListener listener) {
+            super.setItems(items, envolver(listener)); return this;
+        }
+        @Override public AlertDialog create() {
+            AlertDialog d = super.create();
+            d.setOnDismissListener(di -> {
+                if (!cierreNotificado) {
+                    cierreNotificado = true;
+                    dlgEmpiezaCierre(null);
+                }
+                if (extraDismiss != null) extraDismiss.onDismiss(di);
+            });
+            return d;
+        }
+        @Override public AlertDialog show() {
+            AlertDialog d = create();
+            Runnable abrir = () -> {
+                if (destruida || isFinishing() || isDestroyed()) return;
+                try { d.show(); } catch (Exception ignored) { }
+            };
+            if (dlgCerrando > 0) dlgCola.addLast(abrir); else abrir.run();
+            return d;
+        }
     }
     private EditText input() {
         Theme t = theme();
@@ -1652,7 +1748,7 @@ public class MainActivity extends Activity {
                 "📁 Colección y etiquetas", "✏ Editar título, autor y serie", "🖼 Cambiar portada",
                 b.hidden ? "🔓 Quitar de privados" : "🔒 Ocultar en privados (PIN)",
                 "Reiniciar progreso", "Información", "Eliminar de la biblioteca"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle(b.title).setItems(opts, (d, i) -> {
+        dlg().setTitle(b.title).setItems(opts, (d, i) -> {
             switch (i) {
                 case 0: openBook(b); break;
                 case 1: b.favorite = !b.favorite; saveData(); showLibrary(); break;
@@ -1676,12 +1772,12 @@ public class MainActivity extends Activity {
 
     private void pickRating(Book b) {
         String[] opts = {"Sin calificar", "★☆☆☆☆ 1", "★★☆☆☆ 2", "★★★☆☆ 3", "★★★★☆ 4", "★★★★★ 5"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⭐ Calificar «" + b.title + "»")
+        dlg().setTitle("⭐ Calificar «" + b.title + "»")
                 .setItems(opts, (d, i) -> { b.rating = i; saveData(); showLibrary(); }).show();
     }
     private void pickStatus(Book b) {
         String[] opts = {"Sin estado", "Quiero leer", "Leyendo", "Pausado", "Terminado"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📌 Estado de lectura")
+        dlg().setTitle("📌 Estado de lectura")
                 .setItems(opts, (d, i) -> {
                     b.status = i == 0 ? "" : opts[i];
                     b.finished = b.status.equals("Terminado");
@@ -1690,22 +1786,54 @@ public class MainActivity extends Activity {
                 }).show();
     }
 
-    // Privados con PIN local (hash SHA-256; no cifra los archivos, solo oculta).
+    // Privados con PIN local: oculta dentro de la app, NO cifra los
+    // archivos. Hash nuevo PBKDF2 con sal (el SHA-256 pelón anterior se
+    // acepta una vez y se migra al entrar bien) y bloqueo tras fallos:
+    // antes se podía probar un PIN de 4 números sin límite de intentos.
     private String pinHash(String pin) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(("TuLibroFlow:" + pin).getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte x : digest) sb.append(String.format(Locale.ROOT, "%02x", x));
-            return sb.toString();
+            byte[] salt = new byte[16];
+            new SecureRandom().nextBytes(salt);
+            byte[] hash = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(new PBEKeySpec(pin.toCharArray(), salt, 60000, 256))
+                    .getEncoded();
+            return "pbkdf2$60000$"
+                    + android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP) + "$"
+                    + android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP);
         } catch (Exception e) { return ""; }
+    }
+    private boolean pinMatches(String pin, String stored) {
+        try {
+            if (stored == null || stored.isEmpty()) return false;
+            if (!stored.startsWith("pbkdf2$")) {
+                // Formato viejo SHA-256: se acepta y unlockPrivate lo migra.
+                byte[] digest = MessageDigest.getInstance("SHA-256")
+                        .digest(("TuLibroFlow:" + pin).getBytes(StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder();
+                for (byte x : digest) sb.append(String.format(Locale.ROOT, "%02x", x));
+                return MessageDigest.isEqual(sb.toString().getBytes(StandardCharsets.UTF_8),
+                        stored.getBytes(StandardCharsets.UTF_8));
+            }
+            String[] parts = stored.split("\\$");
+            if (parts.length != 4) return false;
+            int iter = Integer.parseInt(parts[1]);
+            if (iter < 10000 || iter > 1000000) return false;
+            byte[] salt = android.util.Base64.decode(parts[2], android.util.Base64.NO_WRAP);
+            byte[] expected = android.util.Base64.decode(parts[3], android.util.Base64.NO_WRAP);
+            byte[] hash = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+                    .generateSecret(new PBEKeySpec(pin.toCharArray(), salt, iter, expected.length * 8))
+                    .getEncoded();
+            return MessageDigest.isEqual(hash, expected);
+        } catch (Exception e) { return false; }
     }
     private boolean hasPin() { return !prefs.getString("pinHash", "").isEmpty(); }
     private void pinDialog(String title, java.util.function.Consumer<String> onPin) {
         EditText input = input();
         input.setHint("PIN de 4 a 8 números");
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle(title).setView(input)
+        dlg().setTitle(title)
+                .setMessage("Oculta los libros privados dentro de la app; no cifra los archivos.")
+                .setView(input)
                 .setPositiveButton("Aceptar", (d, i) -> onPin.accept(input.getText().toString().trim()))
                 .setNegativeButton("Cancelar", null).show();
     }
@@ -1723,11 +1851,33 @@ public class MainActivity extends Activity {
     }
     private void unlockPrivate(Runnable after) {
         if (!hasPin()) { setPin(after); return; }
+        long lockUntil = prefs.getLong("pinLockUntil", 0);
+        long now = System.currentTimeMillis();
+        if (now < lockUntil) {
+            toast("Demasiados intentos: espera " + ((lockUntil - now + 999) / 1000) + " s");
+            return;
+        }
         pinDialog("🔒 Escribe tu PIN", pin -> {
-            if (pinHash(pin).equals(prefs.getString("pinHash", ""))) {
+            String stored = prefs.getString("pinHash", "");
+            if (pinMatches(pin, stored)) {
+                SharedPreferences.Editor ed = prefs.edit()
+                        .remove("pinFails").remove("pinLockUntil");
+                // Migra el hash viejo SHA-256 al nuevo con sal.
+                if (!stored.startsWith("pbkdf2$")) ed.putString("pinHash", pinHash(pin));
+                ed.apply();
                 privateUnlocked = true;
                 if (after != null) after.run();
-            } else toast("PIN incorrecto");
+            } else {
+                int fails = prefs.getInt("pinFails", 0) + 1;
+                if (fails >= 5) {
+                    prefs.edit().remove("pinFails")
+                            .putLong("pinLockUntil", System.currentTimeMillis() + 30000).apply();
+                    toast("PIN incorrecto. Bloqueado 30 s por seguridad");
+                } else {
+                    prefs.edit().putInt("pinFails", fails).apply();
+                    toast("PIN incorrecto (" + fails + "/5)");
+                }
+            }
         });
     }
     private void toggleHidden(Book b) {
@@ -1762,7 +1912,7 @@ public class MainActivity extends Activity {
                 + "\nTiempo de lectura: " + humanTime(b.readingMillis)
                 + "\nAgregado: " + df.format(new Date(b.added))
                 + (b.lastRead > 0 ? "\nÚltima lectura: " + df.format(new Date(b.lastRead)) : "");
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Información").setMessage(msg)
+        dlg().setTitle("Información").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
@@ -1779,7 +1929,7 @@ public class MainActivity extends Activity {
     }
 
     private void confirmDelete(Book b) {
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Eliminar libro")
+        dlg().setTitle("Eliminar libro")
                 .setMessage("¿Eliminar «" + b.title + "» de la biblioteca? Se borra la copia guardada en la app y sus marcadores. El archivo original de tu teléfono no se toca.")
                 .setPositiveButton("Eliminar", (d, i) -> {
                     if (b.sourcePath == null || b.sourcePath.isEmpty()) bookFile(b).delete();
@@ -2013,6 +2163,25 @@ public class MainActivity extends Activity {
             }
         });
         box.addView(mail, optionLp());
+        Button novedades = btn("✨ Novedades v" + appVersion(), t.surface, t.text);
+        novedades.setOnClickListener(v -> dlg()
+                .setTitle("✨ Novedades v" + appVersion())
+                .setMessage("• Los diálogos ya no se enciman: una sola acción por diálogo, "
+                        + "el siguiente espera a que el anterior termine de cerrarse y un "
+                        + "doble toque rápido no dispara la opción dos veces.\n"
+                        + "• Nada se lee a medias en silencio: capítulo EPUB, portada, TXT, "
+                        + "DOCX/ODT, MOBI, catálogo OPDS/WebDAV y respaldo JSON que pasen "
+                        + "su tope ahora avisan o se saltan, en vez de mostrarse cortados "
+                        + "como si el archivo estuviera dañado.\n"
+                        + "• Importar el respaldo ZIP completo ya no sobrescribe tu "
+                        + "biblioteca a mitad de camino: cada archivo entra completo o no "
+                        + "entra, con topes de archivos y tamaño total. Igual al importar "
+                        + "libros desde un ZIP (sin archivos a medias huérfanos).\n"
+                        + "• PIN de privados más fuerte: hash con sal, bloqueo de 30 s tras "
+                        + "5 intentos fallidos y texto claro de que oculta, no cifra.\n\n"
+                        + "Sin DRM, AZW3 ni DjVu. 👑 zakponeck · vargvikernes05@gmail.com")
+                .setPositiveButton("Entendido", null).show());
+        box.addView(novedades, optionLp());
     }
 
     private void libraryOptions() {
@@ -2148,11 +2317,11 @@ public class MainActivity extends Activity {
         pinBtn.setOnClickListener(v -> {
             if (!hasPin()) { setPin(null); return; }
             String[] opts = {"Cambiar PIN", "Bloquear privados ahora", "Quitar PIN"};
-            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔒 Privados").setItems(opts, (d, i) -> {
+            dlg().setTitle("🔒 Privados").setItems(opts, (d, i) -> {
                 if (i == 0) unlockPrivate(() -> setPin(null));
                 else if (i == 1) { privateUnlocked = false; if (filter.equals("🔒 Privados")) filter = "Todos"; toast("🔒 Privados bloqueados"); }
                 else unlockPrivate(() -> {
-                    prefs.edit().remove("pinHash").apply();
+                    prefs.edit().remove("pinHash").remove("pinFails").remove("pinLockUntil").apply();
                     privateUnlocked = false;
                     for (Book bk : books) bk.hidden = false;
                     saveData(); toast("PIN quitado; los libros privados volvieron a verse");
@@ -2195,7 +2364,7 @@ public class MainActivity extends Activity {
                 + "librerías nativas por arquitectura.", 13, t.muted, false));
 
         addCredits(box, t);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("⚙ Opciones y ajustes").setView(sv)
+        dlg().setTitle("⚙ Opciones y ajustes").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> showLibrary()).show();
     }
 
@@ -2222,7 +2391,7 @@ public class MainActivity extends Activity {
             "🎌 Manga / cómic — doble página y recorte",
             "☀ Día claro — Material 3 naranja"
         };
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🎛 Perfil de lectura"
+        dlg().setTitle("🎛 Perfil de lectura"
                         + (inReader && perBookOn() ? " (solo este libro)" : ""))
                 .setItems(opts, (d, i) -> applyReadingProfile(i, inReader)).show();
     }
@@ -2292,7 +2461,7 @@ public class MainActivity extends Activity {
     private void addVocabulary(String word, String context) {
         EditText note = input();
         note.setHint("Significado o nota tuya (opcional)");
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 Guardar «" + word + "»")
+        dlg().setTitle("📝 Guardar «" + word + "»")
                 .setView(note)
                 .setPositiveButton("Guardar", (d, i) -> {
                     try {
@@ -2321,11 +2490,11 @@ public class MainActivity extends Activity {
             items[i] = "📝 " + (o == null ? "" : o.optString("word"))
                     + (o != null && !o.optString("note").isEmpty() ? " — " + o.optString("note") : "");
         }
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 Mi vocabulario (" + a.length() + ")")
+        dlg().setTitle("📝 Mi vocabulario (" + a.length() + ")")
                 .setItems(items, (d, i) -> {
                     JSONObject o = a.optJSONObject(i);
                     if (o == null) return;
-                    new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📝 " + o.optString("word"))
+                    dlg().setTitle("📝 " + o.optString("word"))
                             .setMessage((o.optString("note").isEmpty() ? "" : o.optString("note") + "\n\n")
                                     + (o.optString("context").isEmpty() ? "" : "«" + o.optString("context") + "»\n")
                                     + o.optString("book"))
@@ -2370,7 +2539,7 @@ public class MainActivity extends Activity {
             "📚 Diccionario offline personal (buscar / pegar)",
             "📝 Mi vocabulario"
         };
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧠 Herramientas de estudio")
+        dlg().setTitle("🧠 Herramientas de estudio")
                 .setItems(opts, (d, i) -> {
                     if (i == 0) chapterSummaryDialog();
                     else if (i == 1) chapterKeywordsDialog();
@@ -2399,7 +2568,7 @@ public class MainActivity extends Activity {
         TextView body = tv(msg, 15, theme().text, false);
         body.setTextIsSelectable(true); body.setPadding(dp(18), dp(10), dp(18), dp(18));
         ScrollView sv = new ScrollView(this); sv.addView(body);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧠 " + title).setView(sv)
+        dlg().setTitle("🧠 " + title).setView(sv)
                 .setPositiveButton("Compartir resumen", (d, i) -> {
                     Intent in = new Intent(Intent.ACTION_SEND);
                     in.setType("text/plain");
@@ -2431,7 +2600,7 @@ public class MainActivity extends Activity {
                 + ReadingTools.readingMinutes(text, wpm) + " min"
                 + "\n⏱ Libro completo: " + ReadingTools.wordCount(all.toString()) + " palabras · "
                 + ReadingTools.readingMinutes(all.toString(), wpm) + " min a " + wpm + " palabras/min.";
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔑 Palabras clave y tiempo")
+        dlg().setTitle("🔑 Palabras clave y tiempo")
                 .setMessage(msg).setPositiveButton("Cerrar", null).show();
     }
     private void finishPlanDialog() {
@@ -2443,7 +2612,7 @@ public class MainActivity extends Activity {
         days.setHint("¿En cuántos días quieres terminarlo? Ej. 7");
         days.setInputType(InputType.TYPE_CLASS_NUMBER);
         days.setText(String.valueOf(prefs.getInt("finishPlanDays", 7)));
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🏁 Plan para terminar")
+        dlg().setTitle("🏁 Plan para terminar")
                 .setView(days)
                 .setPositiveButton("Calcular", (d, i) -> {
                     int n;
@@ -2460,7 +2629,7 @@ public class MainActivity extends Activity {
                     int remainingUnits = Math.max(0, chapterTexts.size() - Math.max(0, unit));
                     int wpm = Math.max(60, prefs.getInt("wordsPerMinute", 200));
                     String plan = ReadingTools.finishPlan(remainingWords, remainingUnits, n, wpm, "capítulos");
-                    new AlertDialog.Builder(this, dialogThemeRes())
+                    dlg()
                             .setTitle("🏁 " + current.title).setMessage(plan)
                             .setPositiveButton("Compartir plan", (d2, j) -> {
                                 Intent in = new Intent(Intent.ACTION_SEND);
@@ -2489,11 +2658,11 @@ public class MainActivity extends Activity {
         String answer = (o.optString("note").isEmpty() ? "(sin nota tuya)" : o.optString("note"))
                 + (o.optString("context").isEmpty() ? "" : "\n\n«" + o.optString("context") + "»")
                 + (o.optString("book").isEmpty() ? "" : "\n— " + o.optString("book"));
-        new AlertDialog.Builder(this, dialogThemeRes())
+        dlg()
                 .setTitle("🃏 Tarjeta " + (idx + 1) + "/" + a.length())
                 .setMessage("¿Qué significa?\n\n" + o.optString("word"))
                 .setPositiveButton("Ver respuesta", (d, i) ->
-                    new AlertDialog.Builder(this, dialogThemeRes())
+                    dlg()
                             .setTitle("🃏 " + o.optString("word")).setMessage(answer)
                             .setPositiveButton("✓ La sabía", (d2, j) -> {
                                 try { o.put("seen", o.optInt("seen", 0) + 1); } catch (Exception ignored) { }
@@ -2538,7 +2707,7 @@ public class MainActivity extends Activity {
             }
         });
         ScrollView sv = new ScrollView(this); sv.addView(box);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📚 Diccionario offline personal")
+        dlg().setTitle("📚 Diccionario offline personal")
                 .setView(sv)
                 .setPositiveButton("Guardar diccionario pegado", (d, i) -> {
                     String next = paste.getText().toString();
@@ -2585,7 +2754,7 @@ public class MainActivity extends Activity {
         EditText input = input();
         input.setHint("Pega aquí el texto de personalización exportado");
         input.setMinLines(5);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("↙ Importar personalización").setView(input)
+        dlg().setTitle("↙ Importar personalización").setView(input)
                 .setPositiveButton("Importar", (d, i) -> {
                     try {
                         JSONObject root = new JSONObject(input.getText().toString());
@@ -2663,7 +2832,7 @@ public class MainActivity extends Activity {
         String[] names = new String[THEMES.length];
         for (int i = 0; i < THEMES.length; i++)
             names[i] = (i == prefs.getInt("theme", 0) ? "✓ " : "") + THEMES[i].name;
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tema de lectura").setItems(names, (d, i) -> {
+        dlg().setTitle("Tema de lectura").setItems(names, (d, i) -> {
             prefs.edit().putInt("theme", i).putBoolean("customTheme", false).putBoolean("einkMode", i == THEME_EINK).apply();
             after.run();
         }).show();
@@ -2671,7 +2840,7 @@ public class MainActivity extends Activity {
 
     private void pickSort() {
         String[] opts = {"Recientes primero", "Título A-Z", "Autor A-Z", "Mayor progreso", "Mayor tamaño", "Fecha agregado"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Ordenar por").setItems(opts, (d, i) -> {
+        dlg().setTitle("Ordenar por").setItems(opts, (d, i) -> {
             sortMode = i;
             prefs.edit().putInt("sort", i).apply();
             showLibrary();
@@ -2733,12 +2902,12 @@ public class MainActivity extends Activity {
                 + " · Meta diaria: " + prefs.getInt("dailyGoalMin", 20) + " min"
                 + "\nEspacio usado por libros: " + humanSize(size)
                 + "\n\nÚltimos 7 días:" + week;
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📊 Estadísticas").setMessage(msg)
+        dlg().setTitle("📊 Estadísticas").setMessage(msg)
                 .setPositiveButton("Cerrar", null).show();
     }
 
     private void about() {
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Tu Libro Flow v" + appVersion())
+        dlg().setTitle("Tu Libro Flow v" + appVersion())
                 .setMessage("Lector propio de Brandon Alberto Mendoza Morales (zakponeck).\n"
                         + "Contacto: vargvikernes05@gmail.com\n\n"
                         + "Lee EPUB, PDF, TXT, CBZ/CBR (RAR5), DOCX, ODT, RTF y MOBI sin conexión, con biblioteca Material 3, modo E-Ink, OPDS, WebDAV, perfiles y ajustes por libro, privados con PIN, vocabulario, temas, "
@@ -2825,7 +2994,7 @@ public class MainActivity extends Activity {
                     showLibrary();
                     toast(okF > 0 ? "✓ " + okF + " libro(s) agregados a tu biblioteca" : "No se pudo importar");
                     if (!err.isEmpty())
-                        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Algunos no se pudieron importar")
+                        dlg().setTitle("Algunos no se pudieron importar")
                                 .setMessage(err.trim()).setPositiveButton("Cerrar", null).show();
                 }
             });
@@ -3000,18 +3169,28 @@ public class MainActivity extends Activity {
         byte[] coverBytes = null;
     }
 
+    /**
+     * Lee hasta maxBytes; si la entrada es mayor devuelve null SIN
+     * truncar. Antes varias rutas cortaban en silencio al llegar al
+     * tope y seguían con medio capítulo, media imagen o medio JSON,
+     * que luego fallaba como si el archivo estuviera dañado.
+     */
+    private byte[] readCapped(InputStream in, int maxBytes) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[65536]; int n;
+        while ((n = in.read(buf)) > 0) {
+            if (out.size() + n > maxBytes) return null;
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
     private byte[] readZipEntry(File zip, String entry, int maxBytes) {
         try (ZipFile zf = new ZipFile(zip)) {
             ZipEntry e = zf.getEntry(entry);
             if (e == null) return null;
             try (InputStream in = zf.getInputStream(e)) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[65536]; int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    if (out.size() > maxBytes) break;
-                }
-                return out.toByteArray();
+                return readCapped(in, maxBytes);
             }
         } catch (Exception e) { return null; }
     }
@@ -3021,13 +3200,9 @@ public class MainActivity extends Activity {
             ZipEntry e = zf.getEntry(entry);
             if (e == null) return null;
             try (InputStream in = zf.getInputStream(e)) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[65536]; int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    if (out.size() > 24 * 1024 * 1024) break; // capítulos grandes: no renderizar a medias
-                }
-                return out.toString("UTF-8");
+                // Capítulo mayor de 24 MB: null, no renderizar a medias.
+                byte[] bytes = readCapped(in, 24 * 1024 * 1024);
+                return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
             }
         } catch (Exception e) { return null; }
     }
@@ -3084,10 +3259,8 @@ public class MainActivity extends Activity {
                 ZipEntry ze = zf.getEntry(entry);
                 if (ze != null) {
                     try (InputStream in = zf.getInputStream(ze)) {
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        byte[] buf = new byte[65536]; int n;
-                        while ((n = in.read(buf)) > 0 && out.size() < 8 * 1024 * 1024) out.write(buf, 0, n);
-                        p.coverBytes = out.toByteArray();
+                        // Portada mayor de 8 MB: sin portada, no una imagen cortada.
+                        p.coverBytes = readCapped(in, 8 * 1024 * 1024);
                     }
                 }
             }
@@ -3182,13 +3355,9 @@ public class MainActivity extends Activity {
     private List<String[]> parseTxt(File f) throws Exception {
         byte[] bytes;
         try (InputStream in = new FileInputStream(f)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[65536]; int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                if (out.size() > 32 * 1024 * 1024) break;
-            }
-            bytes = out.toByteArray();
+            bytes = readCapped(in, 32 * 1024 * 1024);
+            if (bytes == null)
+                throw new Exception("archivo de texto demasiado grande (más de 32 MB)");
         }
         String text = specialText(bytes);
         if (text == null) try {
@@ -4044,11 +4213,12 @@ public class MainActivity extends Activity {
                 File f = bookFile(current);
                 byte[] bytes;
                 try (InputStream in = new FileInputStream(f)) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    byte[] buf = new byte[65536]; int n;
-                    while ((n = in.read(buf)) > 0) { out.write(buf, 0, n);
-                        if (out.size() > 64 * 1024 * 1024) break; }
-                    bytes = out.toByteArray();
+                    bytes = readCapped(in, 64 * 1024 * 1024);
+                }
+                if (bytes == null) {
+                    handler.post(() -> toast("Este PDF pesa más de 64 MB: se lee por páginas, "
+                            + "pero no se extrae su texto completo de una vez."));
+                    return;
                 }
                 text = PdfText.extract(bytes, 400000);
             } catch (Exception ignored) { }
@@ -4084,7 +4254,7 @@ public class MainActivity extends Activity {
                         if (hits > 0) toast(hits + " coincidencia(s)");
                     }
                 });
-                new AlertDialog.Builder(this, dialogThemeRes())
+                dlg()
                         .setTitle("📄 Texto del PDF (" + ft.length() + " caracteres)")
                         .setView(box).setNegativeButton("Cerrar", null).show();
             });
@@ -4094,7 +4264,7 @@ public class MainActivity extends Activity {
         String[] items = new String[chapterTitles.size()];
         for (int i = 0; i < items.length; i++)
             items[i] = (i == unit ? "▶ " : "") + (i + 1) + ". " + chapterTitles.get(i);
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Capítulos")
+        dlg().setTitle("Capítulos")
                 .setItems(items, (d, i) -> goToUnit(i, 0)).show();
     }
 
@@ -4109,7 +4279,7 @@ public class MainActivity extends Activity {
             Bookmark m = mine.get(i);
             items[i + 1] = "🔖 " + m.label + (m.note.isEmpty() ? "" : " — " + m.note);
         }
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Marcadores")
+        dlg().setTitle("Marcadores")
                 .setItems(items, (d, i) -> {
                     if (i == 0) addBookmark();
                     else bookmarkOptions(mine.get(i - 1));
@@ -4124,7 +4294,7 @@ public class MainActivity extends Activity {
                 ? "Página " + (unit + 1)
                 : "Cap. " + (unit + 1) + (unit < chapterTitles.size() ? " · " + chapterTitles.get(unit) : "")
                         + " (" + Math.round(current.unitRatio * 100) + "%)";
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔖 " + label).setView(note)
+        dlg().setTitle("🔖 " + label).setView(note)
                 .setPositiveButton("Guardar", (d, i) -> {
                     Bookmark m = new Bookmark();
                     m.bookId = current.id; m.unit = unit; m.ratio = current.unitRatio;
@@ -4137,7 +4307,7 @@ public class MainActivity extends Activity {
     }
 
     private void bookmarkOptions(Bookmark m) {
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔖 " + m.label)
+        dlg().setTitle("🔖 " + m.label)
                 .setMessage(m.note.isEmpty() ? "Sin nota" : m.note)
                 .setPositiveButton("Ir al marcador", (d, i) -> goToUnit(m.unit, m.ratio))
                 .setNeutralButton("Eliminar", (d, i) -> {
@@ -4157,7 +4327,7 @@ public class MainActivity extends Activity {
             for (Book b : books) if (b.id.equals(m.bookId)) title = b.title;
             items[i] = "🔖 " + title + " — " + m.label + (m.note.isEmpty() ? "" : " · " + m.note);
         }
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Todos los marcadores")
+        dlg().setTitle("Todos los marcadores")
                 .setItems(items, (d, i) -> {
                     Bookmark m = all.get(i);
                     for (Book b : books) {
@@ -4175,7 +4345,7 @@ public class MainActivity extends Activity {
     private void searchInBook() {
         EditText q = input();
         q.setHint("Palabra o frase…");
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en el libro").setView(q)
+        dlg().setTitle("🔍 Buscar en el libro").setView(q)
                 .setPositiveButton("Buscar", (d, i) -> {
                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                     if (needle.isEmpty()) return;
@@ -4197,7 +4367,7 @@ public class MainActivity extends Activity {
                         }
                     }
                     if (hits.isEmpty()) { toast("Sin resultados para «" + needle + "»"); return; }
-                    new AlertDialog.Builder(this, dialogThemeRes())
+                    dlg()
                             .setTitle(hits.size() + " resultado(s)")
                             .setItems(labels.toArray(new String[0]), (d2, which) -> {
                                 int[] hit = hits.get(which);
@@ -4515,7 +4685,7 @@ public class MainActivity extends Activity {
         box.addView(dbl, lpMatch());
         addCredits(box, t);
 
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Aa · Ajustes de lectura").setView(sv)
+        dlg().setTitle("Aa · Ajustes de lectura").setView(sv)
                 .setPositiveButton("Listo", (d, i) -> {
                     saveReaderPosition();
                     showReader();
@@ -4837,7 +5007,7 @@ public class MainActivity extends Activity {
         sleepBtn.setOnClickListener(v -> {
             String[] opts = {"Sin temporizador", "10 minutos", "20 minutos", "30 minutos", "60 minutos"};
             int[] mins = {0, 10, 20, 30, 60};
-            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌙 Dormir la voz en…")
+            dlg().setTitle("🌙 Dormir la voz en…")
                     .setItems(opts, (d, i) -> {
                         handler.removeCallbacks(ttsSleepRunnable);
                         if (mins[i] > 0) {
@@ -4852,7 +5022,7 @@ public class MainActivity extends Activity {
         box.addView(pronBtn, optionLp());
         updateTtsCenter(ttsPlaying);
 
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔊 Centro de voz").setView(box)
+        dlg().setTitle("🔊 Centro de voz").setView(box)
                 .setPositiveButton("▶ Leer capítulo", (d, i) -> speakChapter())
                 .setNegativeButton("Cerrar", (d, i) -> ttsStatus = null)
                 .setOnDismissListener(d -> ttsStatus = null)
@@ -4871,7 +5041,7 @@ public class MainActivity extends Activity {
             Voice v = voices.get(i);
             names[i] = v.getLocale().getDisplayName(new Locale("es", "MX")) + " · " + v.getName();
         }
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🗣 Voz").setItems(names, (d, i) -> {
+        dlg().setTitle("🗣 Voz").setItems(names, (d, i) -> {
             tts.setVoice(voices.get(i));
             prefs.edit().putString("ttsVoice", voices.get(i).getName()).apply();
             toast("✓ Voz cambiada");
@@ -4884,7 +5054,7 @@ public class MainActivity extends Activity {
         input.setHint("Una por línea: palabra=pronunciación\nEjemplo: zakponeck=sakponek");
         input.setMinLines(5);
         input.setText(prefs.getString("ttsReplacements", ""));
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🗣 Pronunciaciones personalizadas")
+        dlg().setTitle("🗣 Pronunciaciones personalizadas")
                 .setMessage("La voz dirá la pronunciación que escribas. Una por línea con el formato palabra=pronunciación.")
                 .setView(input)
                 .setPositiveButton("Guardar", (d, i) -> {
@@ -4991,12 +5161,13 @@ public class MainActivity extends Activity {
     private void readBackup(Uri uri) {
         new Thread(() -> {
             try {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] respaldo;
                 try (InputStream in = getContentResolver().openInputStream(uri)) {
-                    byte[] buf = new byte[65536]; int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    respaldo = readCapped(in, 16 * 1024 * 1024);
                 }
-                JSONObject root = new JSONObject(out.toString("UTF-8"));
+                if (respaldo == null)
+                    throw new Exception("respaldo demasiado grande (más de 16 MB)");
+                JSONObject root = new JSONObject(new String(respaldo, StandardCharsets.UTF_8));
                 int restored = 0;
                 JSONArray arr = root.optJSONArray("books");
                 if (arr != null) {
@@ -5071,10 +5242,23 @@ public class MainActivity extends Activity {
                 for (FileHeader h : archive.getFileHeaders()) {
                     if (entry.equals(h.getFileName())) {
                         if (h.isEncrypted()) return null;
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        // Tope DURANTE la extracción: antes la página
+                        // entraba entera en memoria y el tamaño se
+                        // miraba después (página gigante = cierre).
+                        ByteArrayOutputStream out = new ByteArrayOutputStream() {
+                            @Override public synchronized void write(byte[] b, int off, int len) {
+                                if (size() + len > maxBytes)
+                                    throw new IllegalStateException("página demasiado grande");
+                                super.write(b, off, len);
+                            }
+                            @Override public synchronized void write(int b) {
+                                if (size() + 1 > maxBytes)
+                                    throw new IllegalStateException("página demasiado grande");
+                                super.write(b);
+                            }
+                        };
                         archive.extractFile(h, out);
-                        byte[] bytes = out.toByteArray();
-                        return bytes.length > maxBytes ? null : bytes;
+                        return out.toByteArray();
                     }
                 }
             }
@@ -5091,10 +5275,9 @@ public class MainActivity extends Activity {
                     while ((e = zin.getNextEntry()) != null) {
                         String n = e.getName().toLowerCase(Locale.ROOT);
                         if (n.equals("word/document.xml") || n.equals("content.xml")) {
-                            ByteArrayOutputStream out = new ByteArrayOutputStream();
-                            byte[] buf = new byte[65536]; int r;
-                            while ((r = zin.read(buf)) > 0) { out.write(buf, 0, r); if (out.size() > 24*1024*1024) break; }
-                            String xml = out.toString("UTF-8");
+                            byte[] xmlBytes = readCapped(zin, 24 * 1024 * 1024);
+                            if (xmlBytes == null) return null;
+                            String xml = new String(xmlBytes, StandardCharsets.UTF_8);
                             xml = xml.replaceAll("(?i)</(w:p|text:p|text:h)>", "\n\n");
                             xml = xml.replaceAll("(?i)<(w:tab|text:tab)[^>]*/>", "\t");
                             xml = xml.replaceAll("(?i)<(w:br|text:line-break)[^>]*/>", "\n");
@@ -5175,7 +5358,8 @@ public class MainActivity extends Activity {
             if (compression == 2) html.write(palmDocDecompress(data, start, end));
             else if (compression == 1) html.write(data, start, end - start);
             else throw new Exception("MOBI con compresión HUFF/CDIC no soportada");
-            if (html.size() > 24 * 1024 * 1024) break;
+            if (html.size() > 24 * 1024 * 1024)
+                throw new Exception("MOBI demasiado grande (más de 24 MB de texto)");
         }
         String text = new String(html.toByteArray(), StandardCharsets.UTF_8);
         if (text.contains("\uFFFD")) text = new String(html.toByteArray(), Charset.forName("windows-1252"));
@@ -5342,7 +5526,7 @@ public class MainActivity extends Activity {
         EditText author = input(); author.setHint("Autor"); author.setText(b.author);
         EditText series = input(); series.setHint("Serie / saga (opcional)"); series.setText(b.series);
         box.addView(title, lpMatch()); box.addView(author, lpMatch()); box.addView(series, lpMatch());
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("✏ Editar datos del libro").setView(box)
+        dlg().setTitle("✏ Editar datos del libro").setView(box)
                 .setPositiveButton("Guardar", (d, i) -> {
                     if (!title.getText().toString().trim().isEmpty())
                         b.title = title.getText().toString().trim();
@@ -5387,7 +5571,7 @@ public class MainActivity extends Activity {
     private void searchAllBooks() {
         EditText q = input();
         q.setHint("Palabra o frase en todos tus libros…");
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en todos los libros").setView(q)
+        dlg().setTitle("🔍 Buscar en todos los libros").setView(q)
                 .setPositiveButton("Buscar", (d, i) -> {
                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                     if (needle.isEmpty()) return;
@@ -5420,7 +5604,7 @@ public class MainActivity extends Activity {
                         }
                         handler.post(() -> {
                             if (hits.isEmpty()) { toast("Sin resultados en tus libros"); return; }
-                            new AlertDialog.Builder(this, dialogThemeRes()).setTitle(hits.size() + " resultado(s)")
+                            dlg().setTitle(hits.size() + " resultado(s)")
                                     .setItems(labels.toArray(new String[0]), (d2, which) -> {
                                         Object[] hit = hits.get(which);
                                         Book b = (Book) hit[0];
@@ -5445,7 +5629,7 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (Book b : dups) sb.append("• ").append(b.title).append(" (").append(b.format)
                 .append(", ").append(humanSize(b.size)).append(")\n");
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🧹 Duplicados (" + dups.size() + ")")
+        dlg().setTitle("🧹 Duplicados (" + dups.size() + ")")
                 .setMessage("Se conserva la primera copia de cada libro. Se eliminarían:\n\n" + sb)
                 .setPositiveButton("Eliminar duplicados", (d, i) -> {
                     for (Book b : dups) {
@@ -5472,13 +5656,10 @@ public class MainActivity extends Activity {
         }
         int code = c.getResponseCode();
         InputStream in = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        if (in != null) {
-            byte[] buf = new byte[65536]; int n;
-            while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); if (out.size() > 8*1024*1024) break; }
-        }
+        byte[] body = in == null ? new byte[0] : readCapped(in, 8 * 1024 * 1024);
         if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
-        return out.toString("UTF-8");
+        if (body == null) throw new Exception("respuesta demasiado grande (más de 8 MB)");
+        return new String(body, StandardCharsets.UTF_8);
     }
     private void opdsDialog() {
         LinearLayout box = new LinearLayout(this);
@@ -5489,7 +5670,7 @@ public class MainActivity extends Activity {
         url.setHint("https://…/opds");
         url.setText(prefs.getString("opdsUrl", "https://www.gutenberg.org/ebooks.opds/"));
         box.addView(url, lpMatch());
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌐 Catálogos OPDS").setView(box)
+        dlg().setTitle("🌐 Catálogos OPDS").setView(box)
                 .setPositiveButton("Abrir catálogo", (d, i) -> {
                     String u = url.getText().toString().trim();
                     if (u.isEmpty()) return;
@@ -5529,7 +5710,7 @@ public class MainActivity extends Activity {
                 }
                 handler.post(() -> {
                     if (labels.isEmpty()) { toast("El catálogo no traía libros descargables"); return; }
-                    new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🌐 OPDS")
+                    dlg().setTitle("🌐 OPDS")
                             .setItems(labels.toArray(new String[0]), (d, which) -> {
                                 String[] link = links.get(which);
                                 String abs = resolveUrl(url, link[1]);
@@ -5638,7 +5819,7 @@ public class MainActivity extends Activity {
         pass.setHint("Contraseña (no se guarda)");
         pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(url, lpMatch()); box.addView(user, lpMatch()); box.addView(pass, lpMatch());
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("☁ WebDAV").setView(box)
+        dlg().setTitle("☁ WebDAV").setView(box)
                 .setPositiveButton("⬆ Subir respaldo", (d, i) -> webdavSync(
                         url.getText().toString().trim(), user.getText().toString().trim(),
                         pass.getText().toString(), true))
@@ -5698,7 +5879,7 @@ public class MainActivity extends Activity {
         tg.setHint("Etiquetas separadas por coma");
         tg.setText(b.tags);
         box.addView(tg, lpMatch());
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("📁 Colección y etiquetas").setView(box)
+        dlg().setTitle("📁 Colección y etiquetas").setView(box)
                 .setPositiveButton("Guardar", (d, i) -> {
                     b.collection = col.getText().toString().trim();
                     b.tags = tg.getText().toString().trim();
@@ -5745,12 +5926,12 @@ public class MainActivity extends Activity {
         String[] colors = {"Amarillo", "Verde", "Rosa", "Azul", "Naranja", "Morado"};
         String[] styles = {"Fondo", "Subrayado", "Tachado"};
         String[] cats = {"General", "Importante", "Duda", "Cita", "Estudio jurídico", "Tarea"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Color").setItems(colors, (d, ci) ->
-            new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Estilo").setItems(styles, (d2, si) ->
-                new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Categoría").setItems(cats, (d3, ki) -> {
+        dlg().setTitle("🖍 Color").setItems(colors, (d, ci) ->
+            dlg().setTitle("🖍 Estilo").setItems(styles, (d2, si) ->
+                dlg().setTitle("🖍 Categoría").setItems(cats, (d3, ki) -> {
                     EditText note = input();
                     note.setHint("Nota (opcional)");
-                    new AlertDialog.Builder(this, dialogThemeRes())
+                    dlg()
                             .setTitle(colors[ci] + " · " + styles[si] + " · " + cats[ki])
                             .setMessage("«" + sel.substring(0, Math.min(160, sel.length())) + "…»")
                             .setView(note)
@@ -5776,10 +5957,10 @@ public class MainActivity extends Activity {
         if (list.isEmpty()) { toast("Sin subrayados para mostrar"); return; }
         String[] items = new String[list.size()];
         for (int i = 0; i < list.size(); i++) items[i] = highlightLabel(list.get(i));
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Subrayados (" + list.size() + ")")
+        dlg().setTitle("🖍 Subrayados (" + list.size() + ")")
                 .setItems(items, (d, i) -> {
                     Highlight h = list.get(i);
-                    AlertDialog.Builder b = new AlertDialog.Builder(this, dialogThemeRes())
+                    DlgBuilder b = dlg()
                             .setTitle("🖍 " + h.category + " · " + h.color + "/" + h.style)
                             .setMessage("«" + h.text + "»" + (h.note.isEmpty() ? "" : "\n\nNota: " + h.note))
                             .setNegativeButton("Cerrar", null)
@@ -5841,13 +6022,13 @@ public class MainActivity extends Activity {
         if (highlights.isEmpty()) { toast("Todavía no tienes subrayados"); return; }
         String[] opts = {"Ver todos", "🔍 Buscar en subrayados", "↗ Compartir texto",
                 "↗ Exportar Markdown", "↗ Exportar HTML"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🖍 Subrayados y notas (" + highlights.size() + ")")
+        dlg().setTitle("🖍 Subrayados y notas (" + highlights.size() + ")")
                 .setItems(opts, (d, i) -> {
                     if (i == 0) showHighlightList(new ArrayList<>(highlights), false);
                     else if (i == 1) {
                         EditText q = input();
                         q.setHint("Palabra, categoría, color o nota…");
-                        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🔍 Buscar en subrayados").setView(q)
+                        dlg().setTitle("🔍 Buscar en subrayados").setView(q)
                                 .setPositiveButton("Buscar", (d2, j) -> {
                                     String needle = q.getText().toString().trim().toLowerCase(Locale.ROOT);
                                     List<Highlight> found = new ArrayList<>();
@@ -5871,7 +6052,7 @@ public class MainActivity extends Activity {
         String word = sel.split("\\s+")[0].replaceAll("[^\\p{L}\\p{N}-]", "");
         String[] opts = {"📖 Buscar significado de «" + word + "»", "🌐 Traducir selección",
                 "📝 Guardar en Mi vocabulario"};
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("Diccionario").setItems(opts, (d, i) -> {
+        dlg().setTitle("Diccionario").setItems(opts, (d, i) -> {
             if (i == 2) { addVocabulary(word, sel); return; }
             try {
                 String url = i == 0
@@ -5893,7 +6074,7 @@ public class MainActivity extends Activity {
         };
         String[] names = new String[presets.length];
         for (int i = 0; i < presets.length; i++) names[i] = presets[i][0];
-        new AlertDialog.Builder(this, dialogThemeRes()).setTitle("🎨 Tema personalizado").setItems(names, (d, i) -> {
+        dlg().setTitle("🎨 Tema personalizado").setItems(names, (d, i) -> {
             prefs.edit().putBoolean("customTheme", true)
                     .putInt("customBg", Color.parseColor(presets[i][1]))
                     .putInt("customSurface", Color.parseColor(presets[i][2]))
@@ -5904,7 +6085,7 @@ public class MainActivity extends Activity {
     }
 
     private Book importZipBooks(Uri uri) throws Exception {
-        Book last = null; int count = 0;
+        Book last = null; int count = 0; long grandTotal = 0;
         try (InputStream in = getContentResolver().openInputStream(uri);
              ZipInputStream zin = new ZipInputStream(in)) {
             ZipEntry e;
@@ -5930,7 +6111,17 @@ public class MainActivity extends Activity {
                 long total = 0;
                 try (OutputStream out = new FileOutputStream(bookFile(b))) {
                     byte[] buf = new byte[65536]; int n;
-                    while ((n = zin.read(buf)) > 0) { out.write(buf, 0, n); total += n; if (total > 300L*1024*1024) throw new Exception("libro demasiado grande en el ZIP"); }
+                    while ((n = zin.read(buf)) > 0) {
+                        out.write(buf, 0, n); total += n; grandTotal += n;
+                        // Tope por libro y del ZIP entero: 50 libros de
+                        // 300 MB llenarían el teléfono sin avisar.
+                        if (total > 300L*1024*1024) throw new Exception("libro demasiado grande en el ZIP");
+                        if (grandTotal > 1024L*1024*1024) throw new Exception("ZIP demasiado grande en total (más de 1 GB de libros)");
+                    }
+                } catch (Exception ex) {
+                    // Sin archivo a medias huérfano ocupando espacio.
+                    try { bookFile(b).delete(); } catch (Exception ignored) { }
+                    throw ex;
                 }
                 b.size = total;
                 try { extractMetadata(b); } catch (Exception ignored) { }
@@ -5991,7 +6182,7 @@ public class MainActivity extends Activity {
     private void readFullZip(Uri uri) {
         new Thread(() -> {
             try {
-                int files = 0;
+                int files = 0; long grandTotal = 0;
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      ZipInputStream zin = new ZipInputStream(in)) {
                     ZipEntry e;
@@ -6004,9 +6195,34 @@ public class MainActivity extends Activity {
                         else if (name.startsWith("books/")) dest = new File(booksDir(), new File(name).getName());
                         else if (name.startsWith("covers/")) dest = new File(coversDir(), new File(name).getName());
                         else continue;
-                        try (OutputStream out = new FileOutputStream(dest)) {
-                            byte[] buf = new byte[65536]; int n; long total = 0;
-                            while ((n = zin.read(buf)) > 0) { out.write(buf, 0, n); total += n; if (total > 500L*1024*1024) throw new Exception("archivo demasiado grande"); }
+                        if (dest.getName().isEmpty() || dest.getName().equals(".")
+                                || dest.getName().equals("..")) continue;
+                        if (files >= 2000) throw new Exception("demasiados archivos en el ZIP");
+                        // A .tmp y renombrar al terminar la entrada: si el
+                        // ZIP falla a mitad, tu biblioteca/libros actuales
+                        // quedan intactos (antes se sobrescribían directo
+                        // y un fallo dejaba la biblioteca a medias).
+                        File tmp = new File(dest.getParentFile(), dest.getName() + ".importando");
+                        try {
+                            try (OutputStream out = new FileOutputStream(tmp)) {
+                                byte[] buf = new byte[65536]; int n; long total = 0;
+                                while ((n = zin.read(buf)) > 0) {
+                                    out.write(buf, 0, n); total += n; grandTotal += n;
+                                    if (total > 500L*1024*1024) throw new Exception("archivo demasiado grande");
+                                    if (grandTotal > 2L*1024*1024*1024) throw new Exception("ZIP demasiado grande en total (más de 2 GB)");
+                                }
+                            }
+                            if (!tmp.renameTo(dest)) {
+                                try (InputStream tin = new FileInputStream(tmp);
+                                     OutputStream out = new FileOutputStream(dest)) {
+                                    byte[] buf = new byte[65536]; int n;
+                                    while ((n = tin.read(buf)) > 0) out.write(buf, 0, n);
+                                }
+                                tmp.delete();
+                            }
+                        } catch (Exception ex) {
+                            try { tmp.delete(); } catch (Exception ignored) { }
+                            throw ex;
                         }
                         files++;
                     }

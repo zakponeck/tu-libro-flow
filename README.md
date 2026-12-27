@@ -4,6 +4,10 @@ Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)
 
 Código original desde cero (Java; única librería externa: junrar para RAR, ver `docs/LICENCIAS.md`). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
+## Funciones v1.7.1
+
+- **v1.7.1 (pulido):** compuerta de diálogos en los 57 sitios (una acción por diálogo, siguiente espera al cierre, anti doble toque, guardia de pantalla destruida); lecturas con tope sin truncar en silencio (capítulo EPUB 24 MB, portada 8 MB, TXT 32 MB, DOCX/ODT 24 MB, MOBI 24 MB, OPDS/WebDAV 8 MB, respaldo JSON 16 MB, página CBR con tope durante la extracción, texto PDF 64 MB con aviso); importar respaldo ZIP completo atómico por archivo (.tmp + renombrar, topes 2000 archivos/2 GB total) e importar libros ZIP con tope total 1 GB y borrado del parcial si falla; PIN de privados PBKDF2 con sal (migra el SHA-256 viejo al entrar), bloqueo 30 s tras 5 fallos y texto honesto «oculta, no cifra»; Novedades visibles en Créditos. Sin DRM/AZW3/DjVu. Créditos zakponeck + vargvikernes05@gmail.com.
+
 ## Funciones v1.7.0
 
 - **v1.7.0 (herramientas de estudio reales, sin rellenar líneas):** nuevo motor offline `ReadingTools` y botón visible **🧠 Herramientas de estudio** en biblioteca, lector y ⚙ Opciones. Resumen extractivo del capítulo actual con frases reales del libro (compartir o guardar como subrayado categoría Resumen), palabras clave con conteo, tiempo estimado de capítulo/libro según tu velocidad, plan para terminar en X días (palabras, capítulos y min/día), tarjetas de repaso de Mi vocabulario priorizando no vistas/falladas con conteo guardado, y diccionario offline personal pegando líneas `palabra: definición` (búsqueda sin acentos, solo en el teléfono). Pruebas JVM ampliadas. No fingido: no es IA en la nube, no resume PDF escaneado sin texto y no incluye diccionario StarDict/DjVu/OCR. Créditos zakponeck + vargvikernes05@gmail.com.
