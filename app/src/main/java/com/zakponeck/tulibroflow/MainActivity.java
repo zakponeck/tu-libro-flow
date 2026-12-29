@@ -2166,7 +2166,9 @@ public class MainActivity extends Activity {
         Button novedades = btn("✨ Novedades v" + appVersion(), t.surface, t.text);
         novedades.setOnClickListener(v -> dlg()
                 .setTitle("✨ Novedades v" + appVersion())
-                .setMessage("• Los diálogos ya no se enciman: una sola acción por diálogo, "
+                .setMessage("• Seguridad WebDAV: un servidor disfrazado tipo 127.evil.com ya no pasa como red local; tu usuario y contraseña solo viajan por https o a una IP real de tu WiFi.\n"
+                        + "• El resumen de estudio ya no corta frases en abreviaturas como Lic., Dr. o Art. (útil en textos jurídicos) y el plan para terminar muestra la velocidad real que usa en el cálculo.\n"
+                        + "• Antes: los diálogos ya no se enciman: una sola acción por diálogo, "
                         + "el siguiente espera a que el anterior termine de cerrarse y un "
                         + "doble toque rápido no dispara la opción dos veces.\n"
                         + "• Nada se lee a medias en silencio: capítulo EPUB, portada, TXT, "

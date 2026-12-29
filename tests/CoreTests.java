@@ -38,6 +38,16 @@ public class CoreTests{
   java.util.List hits=(java.util.List)call("ReadingTools","searchDictionary",new Class[]{java.util.Map.class,String.class,int.class},dict,"amp",5);
   n++; if(hits.isEmpty()||!String.valueOf(hits.get(0)).contains("amparo")) throw new AssertionError("diccionario busqueda");
   eq(call("ReadingTools","nextFlashcard",new Class[]{int.class,int[].class,int[].class,int.class},3,new int[]{5,0,5},new int[]{0,0,4},-1),1,"tarjeta no vista primero");
+  eq(call("UrlSafety","credentialsAllowed",new Class[]{String.class},"http://127.evil.com/dav"),false,"127 disfrazado bloqueado");
+  eq(call("UrlSafety","credentialsAllowed",new Class[]{String.class},"http://192.168.evil.com/dav"),false,"192.168 disfrazado bloqueado");
+  eq(call("UrlSafety","credentialsAllowed",new Class[]{String.class},"http://10.0.0.5/dav"),true,"10 real ok");
+  eq(call("UrlSafety","credentialsAllowed",new Class[]{String.class},"https:///dav"),false,"https sin host no");
+  eq(call("UrlSafety","credentialsAllowed",new Class[]{String.class},"http://169.254.1.2/dav"),true,"enlace local ok");
+  String plan2=(String)call("ReadingTools","finishPlan",new Class[]{int.class,int.class,int.class,int.class,String.class},6000,10,5,5000,"capítulos");
+  n++; if(!plan2.contains("600 palabras/min")||!plan2.contains("Tiempo estimado: 10 min")) throw new AssertionError("plan wpm acotado: "+plan2);
+  java.util.List frases=(java.util.List)call("ReadingTools","sentences",new Class[]{String.class},
+   "El Lic. Brandon citó el Art. 14 constitucional en su escrito de demanda inicial. Después el Dr. Pérez respondió con un argumento distinto y más largo.");
+  eq(frases.size(),2,"abreviaturas no cortan frase");
   System.out.println("CoreTests OK ("+n+" pruebas)");
  }
 }

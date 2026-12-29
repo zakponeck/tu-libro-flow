@@ -98,10 +98,14 @@ final class ReadingTools {
         List<String> out = new ArrayList<>();
         if (text == null) return out;
         String clean = text.replace('\r', '\n');
-        // Respeta párrafos y corta por puntuación final sin perder abreviaturas comunes.
+        // Abreviaturas comunes (jurídicas incluidas) no cortan la frase:
+        // "El Lic. Brandon citó el Art. 14..." es una sola frase para el resumen.
+        clean = clean.replaceAll("(?i)\\b(Lic|Dr|Dra|Sr|Sra|Srta|Ing|Arq|Prof|Art|Arts|Núm|Num|Pág|Pag|Cap|Vol|Ed|Ej|Etc|Vs|Av|Col|Fracc|C\\.P)\\.\\s",
+                "$1\\u0001 ");
+        // Respeta párrafos y corta por puntuación final.
         String[] parts = clean.split("(?<=[.!?…])\\s+|\\n{2,}");
         for (String part : parts) {
-            String s = part.replaceAll("\\s+", " ").trim();
+            String s = part.replace('\u0001', '.').replaceAll("\\s+", " ").trim();
             if (s.length() >= 35 && s.length() <= 420) out.add(s);
         }
         return out;
@@ -166,14 +170,17 @@ final class ReadingTools {
     static String finishPlan(int remainingWords, int remainingUnits, int days,
                              int wordsPerMinute, String unitName) {
         int safeDays = Math.max(1, Math.min(365, days));
-        int minutes = readingMinutesFromWords(remainingWords, wordsPerMinute);
+        remainingWords = Math.max(0, remainingWords);
+        remainingUnits = Math.max(0, remainingUnits);
+        int wpm = Math.max(60, Math.min(600, wordsPerMinute));
+        int minutes = readingMinutesFromWords(remainingWords, wpm);
         int perDay = (int) Math.ceil(minutes / (double) safeDays);
         double unitsPerDay = remainingUnits <= 0 ? 0 : remainingUnits / (double) safeDays;
         StringBuilder sb = new StringBuilder();
         sb.append("Te faltan unas ").append(remainingWords).append(" palabras");
         if (remainingUnits > 0) sb.append(" en ").append(remainingUnits).append(' ').append(unitName);
         sb.append(".\nTiempo estimado: ").append(minutes).append(" min a ")
-          .append(Math.max(60, wordsPerMinute)).append(" palabras/min.");
+          .append(wpm).append(" palabras/min.");
         sb.append("\nPlan en ").append(safeDays).append(safeDays == 1 ? " día" : " días")
           .append(": ").append(perDay).append(" min/día");
         if (remainingUnits > 0) {

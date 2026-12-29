@@ -4,6 +4,10 @@ Lector de libros Android propio de **Brandon Alberto Mendoza Morales (zakponeck)
 
 Código original desde cero (Java; única librería externa: junrar para RAR, ver `docs/LICENCIAS.md`). No copia código ni recursos de Moon+ Reader ni de ninguna otra app; solo toma la idea general de un lector completo.
 
+## Funciones v1.7.2
+
+- **v1.7.2 (pulido):** WebDAV ya no acepta hosts disfrazados (`127.evil.com`, `192.168.evil.com`) como red local: la IPv4 se valida completa y https exige host real, así usuario/contraseña solo viajan por https o IP local verdadera (incluye enlace local 169.254 y CGNAT 100.64–127). El resumen extractivo ya no corta frases en abreviaturas (Lic., Dr., Dra., Sr., Art., Pág., Cap.…) y el plan para terminar muestra la velocidad acotada (60–600 palabras/min) que realmente usa, sin palabras negativas. Pruebas JVM ampliadas. Sin DRM/AZW3/DjVu (honesto: PDF escaneado sin OCR, MOBI HUFF/CDIC no, PIN oculta no cifra). Créditos zakponeck + vargvikernes05@gmail.com.
+
 ## Funciones v1.7.1
 
 - **v1.7.1 (pulido):** compuerta de diálogos en los 57 sitios (una acción por diálogo, siguiente espera al cierre, anti doble toque, guardia de pantalla destruida); lecturas con tope sin truncar en silencio (capítulo EPUB 24 MB, portada 8 MB, TXT 32 MB, DOCX/ODT 24 MB, MOBI 24 MB, OPDS/WebDAV 8 MB, respaldo JSON 16 MB, página CBR con tope durante la extracción, texto PDF 64 MB con aviso); importar respaldo ZIP completo atómico por archivo (.tmp + renombrar, topes 2000 archivos/2 GB total) e importar libros ZIP con tope total 1 GB y borrado del parcial si falla; PIN de privados PBKDF2 con sal (migra el SHA-256 viejo al entrar), bloqueo 30 s tras 5 fallos y texto honesto «oculta, no cifra»; Novedades visibles en Créditos. Sin DRM/AZW3/DjVu. Créditos zakponeck + vargvikernes05@gmail.com.
